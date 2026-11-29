@@ -1,0 +1,17 @@
+# ============================================================
+# Backend Docker Build Context Exclusions
+# ============================================================
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.venv
+.env
+.env.*
+*.log
+*.md
+.DS_Store
+tests/
+uploads/*
+docs/
+seed.py
