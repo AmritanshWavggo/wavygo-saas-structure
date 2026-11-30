@@ -88,8 +88,8 @@ function Sidebar({ collapsed, onToggleCollapse, mobileOpen, onCloseMobile }) {
       >
         <div className={`flex h-[74px] items-center border-b border-white/[0.08] ${collapsed ? 'justify-center px-3' : 'justify-between px-4'}`}>
           <NavLink to="/app/dashboard" onClick={onCloseMobile} aria-label="WavyGo Vendor dashboard" className={`flex min-w-0 items-center ${collapsed ? 'justify-center' : ''}`}>
-            <span className={`grid h-10 shrink-0 place-items-center rounded-xl bg-white ${collapsed ? 'w-12 px-0.5' : 'w-[168px] px-1.5'}`}>
-              <img src="/images/logo.jpeg" alt="WavyGo" className={`object-contain ${collapsed ? 'h-auto w-11' : 'h-8 w-[156px]'}`} />
+            <span className={`grid h-10 shrink-0 place-items-center ${collapsed ? 'w-12' : 'w-[168px]'}`}>
+              <img src="/images/wavygo-logo-white.png" alt="WavyGo" className={`object-contain ${collapsed ? 'h-auto w-11' : 'h-8 w-[156px]'}`} />
             </span>
           </NavLink>
           <button

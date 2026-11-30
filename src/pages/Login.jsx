@@ -26,10 +26,10 @@ const fleetHighlights = [
 function BrandLogo({ className = '' }) {
   return (
     <span
-      className={`inline-flex rounded-xl bg-white p-2 shadow-[0_8px_24px_rgba(8,24,22,0.12)] ${className}`}
+      className={`inline-flex ${className}`}
     >
       <img
-        src="/images/logo.jpeg"
+        src="/images/wavygo-logo-white.png"
         alt="WavyGo"
         width="162"
         height="40"
