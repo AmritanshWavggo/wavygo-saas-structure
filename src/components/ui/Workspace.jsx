@@ -84,6 +84,8 @@ const badgeStyles = {
   'Expires soon': 'bg-amber-50 text-amber-700 ring-amber-600/15',
   Pending: 'bg-amber-50 text-amber-700 ring-amber-600/15',
   Partial: 'bg-amber-50 text-amber-700 ring-amber-600/15',
+  'Partially Paid': 'bg-amber-50 text-amber-700 ring-amber-600/15',
+  'Under Review': 'bg-purple-50 text-purple-700 ring-purple-600/15',
   Ongoing: 'bg-blue-50 text-blue-700 ring-blue-600/15',
   Rented: 'bg-blue-50 text-blue-700 ring-blue-600/15',
   Maintenance: 'bg-violet-50 text-violet-700 ring-violet-600/15',

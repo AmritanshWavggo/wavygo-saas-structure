@@ -225,16 +225,38 @@ export function DemoDataProvider({ children }) {
     return request
   }, [])
 
-  async function syncCustomers() {
+  async function syncCustomers(overrideBookings = null) {
+    function customerMergeKey(phone, name, id) {
+      const digits = String(phone || '').replace(/\D/g, '')
+      if (digits.length >= 10) return `p:${digits.slice(-10)}`
+      if (digits.length >= 6) return `p:${digits}`
+      if (name && String(name).trim()) return `n:${String(name).toLowerCase().trim()}`
+      return `id:${String(id || '').trim()}`
+    }
+
     try {
-      const res = await customerService.listCustomers({ limit: 100 })
-      const backendCustomers = Array.isArray(res) ? res : res?.customers || res?.items || []
+      const limit = 100
+      let skip = 0
+      const backendCustomers = []
+      while (true) {
+        const res = await customerService.listCustomers({ skip, limit })
+        const pageItems = Array.isArray(res) ? res : res?.customers || res?.items || []
+        backendCustomers.push(...pageItems)
+        const total = Array.isArray(res) ? pageItems.length : Number(res?.total ?? pageItems.length)
+        if (Array.isArray(res) || pageItems.length < limit || backendCustomers.length >= total) {
+          break
+        }
+        skip += limit
+      }
+
       const mapped = backendCustomers.map((c) => ({
         id: c.id || c._id,
         name: c.name,
         phone: c.phone,
         email: c.email || '',
         status: c.status || 'Verified',
+        email_verified: Boolean(c.email_verified ?? (c.status === 'Verified')),
+        phone_verified: Boolean(c.phone_verified ?? (c.status === 'Verified')),
         bookings: c.bookings ?? 0,
         active: c.active ?? 0,
         paid: c.paid ?? 0,
@@ -247,25 +269,27 @@ export function DemoDataProvider({ children }) {
 
         // 1. Add mapped backend customers
         mapped.forEach((c) => {
-          const key = (c.phone || c.name || c.id || '').toLowerCase().trim()
+          const key = customerMergeKey(c.phone, c.name, c.id)
           if (key) customerMap.set(key, c)
         })
 
-        // 2. Retain any locally added customer
+        // 2. Retain any locally added un-synced customer
         ;(current.customers || []).forEach((c) => {
-          const key = (c.phone || c.name || c.id || '').toLowerCase().trim()
+          if (c.backendSynced) return
+          const key = customerMergeKey(c.phone, c.name, c.id)
           if (key && !customerMap.has(key)) {
             customerMap.set(key, c)
           }
         })
 
         // 3. Ensure any customer entered during bookings is displayed in customers
-        ;(current.bookings || []).forEach((b) => {
+        const sourceBookings = Array.isArray(overrideBookings) ? overrideBookings : (current.bookings || [])
+        sourceBookings.forEach((b) => {
           const cName = (b.customer || b.customer_details?.name || '').trim()
           const cPhone = (b.phone || b.customer_details?.phone || '').trim()
           const cEmail = (b.email || b.customer_details?.email || '').trim()
           if (cName) {
-            const key = (cPhone || cName).toLowerCase().trim()
+            const key = customerMergeKey(cPhone, cName, b.customer_details?.id || b.id)
             if (!customerMap.has(key)) {
               customerMap.set(key, {
                 id: b.customer_details?.id || `CU-${String(b.id || Date.now()).replace(/\D/g, '').slice(-5) || '101'}`,
@@ -273,8 +297,10 @@ export function DemoDataProvider({ children }) {
                 phone: cPhone || '—',
                 email: cEmail,
                 status: 'Verified',
+                phone_verified: Boolean(cPhone),
+                email_verified: Boolean(cEmail),
                 bookings: 1,
-                active: b.status === 'Active' ? 1 : 0,
+                active: ['Active', 'Confirmed', 'Returned'].includes(b.status) ? 1 : 0,
                 paid: Number(b.paid) || 0,
                 pending: Number(b.pending) || 0,
                 backendSynced: Boolean(b.backendSynced),
@@ -293,14 +319,15 @@ export function DemoDataProvider({ children }) {
       setData((current) => {
         const customerMap = new Map()
         ;(current.customers || []).forEach((c) => {
-          const key = (c.phone || c.name || c.id || '').toLowerCase().trim()
+          const key = customerMergeKey(c.phone, c.name, c.id)
           if (key) customerMap.set(key, c)
         })
-        ;(current.bookings || []).forEach((b) => {
+        const sourceBookings = Array.isArray(overrideBookings) ? overrideBookings : (current.bookings || [])
+        sourceBookings.forEach((b) => {
           const cName = (b.customer || b.customer_details?.name || '').trim()
           const cPhone = (b.phone || b.customer_details?.phone || '').trim()
           if (cName) {
-            const key = (cPhone || cName).toLowerCase().trim()
+            const key = customerMergeKey(cPhone, cName, b.customer_details?.id || b.id)
             if (!customerMap.has(key)) {
               customerMap.set(key, {
                 id: b.customer_details?.id || `CU-${String(b.id || Date.now()).replace(/\D/g, '').slice(-5) || '101'}`,
@@ -309,7 +336,7 @@ export function DemoDataProvider({ children }) {
                 email: b.email || b.customer_details?.email || '',
                 status: 'Verified',
                 bookings: 1,
-                active: b.status === 'Active' ? 1 : 0,
+                active: ['Active', 'Confirmed', 'Returned'].includes(b.status) ? 1 : 0,
                 paid: Number(b.paid) || 0,
                 pending: Number(b.pending) || 0,
                 backendSynced: false,
@@ -369,8 +396,8 @@ export function DemoDataProvider({ children }) {
         ...current,
         bookings: mapped,
       }))
-      // Sync customer records whenever bookings are refreshed
-      syncCustomers()
+      // Sync customer records with freshly fetched bookings
+      await syncCustomers(mapped)
     } catch (err) {
       console.warn('syncOfflineBookings error:', err)
     }
@@ -434,19 +461,42 @@ export function DemoDataProvider({ children }) {
 
   async function syncMaintenance() {
     try {
-      const backendMaint = await maintenanceService.listMaintenance()
+      const backendMaint = await maintenanceService.listMaintenance({ limit: 100 })
       const list = Array.isArray(backendMaint) ? backendMaint : []
-      const mapped = list.map((m) => ({
-        id: m.id,
-        vehicle: m.vehicle || m.vehicle_name,
-        type: m.type || m.maintenance_type,
-        start: m.start || m.start_date,
-        expected: m.expected || m.expected_date,
-        cost: Number(m.cost || m.estimated_cost) || 0,
-        payment: m.payment || m.payment_status || 'Paid',
-        status: m.status || 'Ongoing',
-        backendSynced: true,
-      }))
+      const mapped = list.map((m) => {
+        const cost = Number(m.cost ?? m.estimated_cost ?? 0) || 0
+        const payStatus = m.payment || m.payment_status || 'Pending'
+        const paidAmount = m.paid_amount != null
+          ? Number(m.paid_amount) || 0
+          : payStatus === 'Paid'
+            ? cost
+            : 0
+        return {
+          id: m.id,
+          vehicle_id: m.vehicle_id || null,
+          vehicle: m.vehicle || m.vehicle_name,
+          registration: m.registration || null,
+          type: m.type || m.maintenance_type,
+          damage_details: m.damage_details || m.issue || '',
+          issue: m.issue || m.damage_details || '',
+          start: m.start || m.start_date,
+          expected: m.expected || m.expected_date || '',
+          cost,
+          paid_amount: paidAmount,
+          payment: payStatus,
+          payment_method: m.payment_method || null,
+          payment_reference: m.payment_reference || null,
+          paid_at: m.paid_at || null,
+          completed_at: m.completed_at || null,
+          payment_history: Array.isArray(m.payment_history) ? m.payment_history : [],
+          mechanic_name: m.mechanic_name || '',
+          notes: m.notes || '',
+          status: m.status || 'Ongoing',
+          created_at: m.created_at || '',
+          updated_at: m.updated_at || '',
+          backendSynced: true,
+        }
+      })
       setData((current) => ({
         ...current,
         maintenance: mapped,

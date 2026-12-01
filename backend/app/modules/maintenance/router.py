@@ -7,6 +7,7 @@ from app.modules.auth.security import get_optional_vendor
 from app.modules.maintenance.schemas import (
     MaintenanceCreate,
     MaintenanceUpdate,
+    MaintenancePaymentRequest,
     MaintenanceResponse,
     MaintenanceStatsResponse,
     VehicleReviewStatusUpdate,
@@ -122,18 +123,51 @@ def update_maintenance(record_id: str, payload: MaintenanceUpdate, request: Requ
 
 
 @router.post(
-    "/{record_id}/complete",
+    "/{record_id}/payment",
     response_model=MaintenanceResponse,
-    summary="Complete maintenance job",
+    summary="Record payment for maintenance job",
+    description="Records partial or full payment against a maintenance job and synchronizes finance expenses & cashflow.",
 )
-def complete_maintenance(record_id: str, request: Request) -> MaintenanceResponse:
-    res = maintenance_service.complete_maintenance(record_id)
+def record_maintenance_payment(record_id: str, payload: MaintenancePaymentRequest, request: Request) -> MaintenanceResponse:
+    tenant_id = _get_tenant_id(request)
+    res = maintenance_service.record_payment(record_id, payload, tenant_id=tenant_id)
     if not res:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Maintenance record '{record_id}' not found.",
         )
     return res
+
+
+@router.post(
+    "/{record_id}/complete",
+    response_model=MaintenanceResponse,
+    summary="Complete maintenance job",
+)
+def complete_maintenance(record_id: str, request: Request, return_to_available: bool = Query(True)) -> MaintenanceResponse:
+    tenant_id = _get_tenant_id(request)
+    res = maintenance_service.complete_maintenance(record_id, return_to_available=return_to_available, tenant_id=tenant_id)
+    if not res:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Maintenance record '{record_id}' not found.",
+        )
+    return res
+
+
+@router.delete(
+    "/{record_id}",
+    summary="Delete maintenance record",
+)
+def delete_maintenance(record_id: str, request: Request) -> Dict[str, Any]:
+    tenant_id = _get_tenant_id(request)
+    deleted = maintenance_service.delete_maintenance(record_id, tenant_id=tenant_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Maintenance record '{record_id}' not found.",
+        )
+    return {"success": True, "message": f"Maintenance record '{record_id}' deleted successfully."}
 
 
 @router.post("/vehicle-status", summary="Update vehicle review status (POST)")

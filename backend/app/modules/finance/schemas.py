@@ -45,14 +45,18 @@ class ExpenseResponse(BaseModel):
     category: str
     title: str
     amount: float
+    paid_amount: Optional[float] = None
+    maintenance_id: Optional[str] = None
+    vehicle_id: Optional[str] = None
+    vehicle: Optional[str] = None
     date: str
     payment_method: str
     payee: Optional[str] = None
     reference: Optional[str] = None
     status: str
     notes: Optional[str] = None
-    created_at: str
-    updated_at: str
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class MonthlyFinanceData(BaseModel):
@@ -81,6 +85,8 @@ class FinanceOverviewResponse(BaseModel):
     total_expenses: float = Field(..., description="Total operating + maintenance expenses")
     operating_expenses: float = Field(..., description="Fleet hub, rent, utilities, fuel, and staff expenses")
     maintenance_costs: float = Field(..., description="Total fleet repair, spare parts, and servicing costs")
+    paid_maintenance_costs: float = Field(0.0, description="Maintenance expenses paid/settled")
+    pending_maintenance_costs: float = Field(0.0, description="Unpaid/pending maintenance payables")
     estimated_net: float = Field(..., description="Net earnings (total_revenue - total_expenses)")
     profit_margin_pct: float = Field(..., description="Net profit margin percentage")
     comparison_chart: List[MonthlyFinanceData] = Field(..., description="Monthly trend for revenue vs expenses")

@@ -378,15 +378,7 @@ class BookingService:
                             session=session,
                         )
 
-                    # 2. Persist booking document
-                    db["bookings"].replace_one(
-                        {"id": booking_id},
-                        {**record, "_id": booking_id},
-                        upsert=True,
-                        session=session,
-                    )
-
-                    # 3. Auto-sync or create customer in customers module collection
+                    # 2. Auto-sync or create customer in customers module collection first so booking stores canonical customer _id
                     phone_raw = payload.customer.phone.strip() if payload.customer.phone else ""
                     phone_norm = re.sub(r"\D", "", phone_raw)
                     c_name = payload.customer.name.strip()
@@ -412,6 +404,10 @@ class BookingService:
                             c_conds.append({"id": payload.customer.customer_id})
                     if phone_norm:
                         c_conds.append({"phone_normalized": phone_norm})
+                        if len(phone_norm) == 10:
+                            c_conds.append({"phone_normalized": f"91{phone_norm}"})
+                        elif len(phone_norm) == 12 and phone_norm.startswith("91"):
+                            c_conds.append({"phone_normalized": phone_norm[2:]})
                     if phone_raw:
                         c_conds.append({"phone": phone_raw})
                     if c_email:
@@ -448,22 +444,57 @@ class BookingService:
                             "name": c_name,
                             "phone": phone_raw,
                             "phone_normalized": phone_norm,
-                            "email": c_email,
                             "aadhaar_number": aadhaar_number,
                             "driving_licence_number": driving_licence_number,
                             "status": "Verified",
+                            "phone_verified": True,
+                            "email_verified": bool(c_email),
                             "bookings": 1,
-                            "active": 0,
+                            "active": 1,
                             "paid": 0.0,
                             "pending": float(pending_amount),
                             "created_at": now_utc,
                             "updated_at": now_utc,
                         }
+                        if c_email:
+                            new_cust["email"] = c_email
                         if t_id_val is not None:
                             new_cust["tenant_id"] = t_id_val
-                        ins_res = db["customers"].insert_one(new_cust, session=session)
-                        customer_details["id"] = str(ins_res.inserted_id)
-                        record["customer_details"]["id"] = str(ins_res.inserted_id)
+                        try:
+                            ins_res = db["customers"].insert_one(new_cust, session=session)
+                            customer_details["id"] = str(ins_res.inserted_id)
+                            record["customer_details"]["id"] = str(ins_res.inserted_id)
+                        except Exception:
+                            fallback_cust = db["customers"].find_one(cust_query, session=session)
+                            if not fallback_cust:
+                                raise
+                            db["customers"].update_one(
+                                {"_id": fallback_cust["_id"]},
+                                {
+                                    "$inc": {
+                                        "bookings": 1,
+                                        "active": 1,
+                                        "paid": float(initial_paid),
+                                        "pending": float(pending_amount),
+                                    },
+                                    "$set": {
+                                        "updated_at": now_utc,
+                                        "aadhaar_number": aadhaar_number,
+                                        "driving_licence_number": driving_licence_number,
+                                    },
+                                },
+                                session=session,
+                            )
+                            customer_details["id"] = str(fallback_cust["_id"])
+                            record["customer_details"]["id"] = str(fallback_cust["_id"])
+
+                    # 3. Persist booking document after customer_details.id is resolved
+                    db["bookings"].replace_one(
+                        {"id": booking_id},
+                        {**record, "_id": booking_id},
+                        upsert=True,
+                        session=session,
+                    )
 
                     # 4. Insert initial payment record into payments collection atomically
                     if initial_paid > 0 and payment_details.get("transactions"):

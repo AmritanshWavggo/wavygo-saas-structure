@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom'
 import { useDemoData } from '../../data/DemoDataContext.jsx'
 import { vehicleService } from '../../services/vehicleService.js'
 import { maintenanceService } from '../../services/maintenanceService.js'
+import { CreateMaintenanceModal } from '../../components/MaintenanceModals.jsx'
 import {
   ArrowDownUp,
   CalendarDays,
@@ -261,6 +262,9 @@ function Vehicles() {
     updateRecord,
     deleteRecord,
     syncVehicles = () => {},
+    syncMaintenance = () => {},
+    syncFinance = () => {},
+    syncNotifications = () => {},
     vehiclesLoading = false,
     vehiclesError = null,
   } = useDemoData()
@@ -276,6 +280,7 @@ function Vehicles() {
   const [editError, setEditError] = useState('')
   const [isSavingEdit, setIsSavingEdit] = useState(false)
   const [vehicleToDelete, setVehicleToDelete] = useState(null)
+  const [maintenanceVehicle, setMaintenanceVehicle] = useState(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [notice, setNotice] = useState('')
   const [page, setPage] = useState(1)
@@ -374,13 +379,19 @@ function Vehicles() {
     setEditError('')
 
     try {
+      const wantsMaintenance =
+        editFormData.fleetAvailability === 'Maintenance' &&
+        editingVehicle.availability !== 'Maintenance'
+
       const updates = {
         makeModel: editFormData.makeModel.trim(),
         registration: editFormData.registration.trim().toUpperCase(),
         type: editFormData.type,
         fuel: editFormData.fuel,
         transmission: editFormData.transmission,
-        fleetAvailability: editFormData.fleetAvailability,
+        fleetAvailability: wantsMaintenance
+          ? editingVehicle.availability || 'Under Review'
+          : editFormData.fleetAvailability,
         showOnWavygo: Boolean(editFormData.showOnWavygo),
       }
 
@@ -402,7 +413,8 @@ function Vehicles() {
 
       await vehicleService.updateVehicle(editingVehicle.id, updates)
 
-      updateRecord('vehicles', editingVehicle.id, {
+      const updatedVehicleObj = {
+        ...editingVehicle,
         name: updates.makeModel,
         makeModel: updates.makeModel,
         registration: updates.registration,
@@ -424,23 +436,25 @@ function Vehicles() {
         location: updates.pickupAddress || editingVehicle.location,
         pickupAddress: updates.pickupAddress || editingVehicle.pickupAddress,
         pickupNotes: updates.pickupNotes,
-      })
+      }
+
+      updateRecord('vehicles', editingVehicle.id, updatedVehicleObj)
 
       if (typeof syncVehicles === 'function') {
         await syncVehicles({ force: true })
       }
 
-      setNotice(`Vehicle "${updates.makeModel}" updated successfully.`)
+      const previousSelectedId = selectedVehicle?.id
       setEditingVehicle(null)
-      if (selectedVehicle?.id === editingVehicle.id) {
-        setSelectedVehicle((prev) => ({
-          ...prev,
-          ...updates,
-          name: updates.makeModel,
-          price: updates.dailyRate,
-          availability: updates.fleetAvailability,
-          location: updates.pickupAddress || prev.location,
-        }))
+      if (previousSelectedId === editingVehicle.id) {
+        setSelectedVehicle(updatedVehicleObj)
+      }
+
+      if (wantsMaintenance) {
+        setNotice(`Complete maintenance details to send "${updates.makeModel}" to Maintenance.`)
+        setMaintenanceVehicle(updatedVehicleObj)
+      } else {
+        setNotice(`Vehicle "${updates.makeModel}" updated successfully.`)
       }
     } catch (err) {
       console.error('Error updating vehicle:', err)
@@ -556,13 +570,13 @@ function Vehicles() {
   }
 
   async function handleAvailabilityChange(vehicleId, availability) {
-    const result = updateRecord('vehicles', vehicleId, {
-      availability,
-      fleetAvailability: availability,
-    })
-
-    if (!result?.success) {
-      setNotice(result?.error || 'Unable to update vehicle availability.')
+    const targetVehicle = vehicles.find((v) => v.id === vehicleId)
+    if (availability === 'Maintenance' && targetVehicle?.availability !== 'Maintenance') {
+      if (targetVehicle) {
+        setMaintenanceVehicle(targetVehicle)
+      } else {
+        setNotice('Unable to open maintenance form for this vehicle.')
+      }
       return
     }
 
@@ -570,13 +584,19 @@ function Vehicles() {
       await vehicleService.updateVehicle(vehicleId, {
         fleetAvailability: availability,
       })
+
+      updateRecord('vehicles', vehicleId, {
+        availability,
+        fleetAvailability: availability,
+      })
+
       if (typeof syncVehicles === 'function') {
-        syncVehicles({ force: true })
+        await syncVehicles({ force: true })
       }
       setNotice(`Vehicle availability updated to ${availability}.`)
     } catch (err) {
       console.warn('updateVehicle availability error:', err)
-      setNotice(`Vehicle availability updated locally to ${availability}.`)
+      setNotice(err?.message || 'Unable to update vehicle availability.')
     }
   }
 
@@ -884,7 +904,32 @@ function Vehicles() {
                       </td>
 
                       <td className="px-5 py-4">
-                        <div className="flex justify-end gap-1">
+                        <div className="flex flex-wrap justify-end gap-1">
+                          {vehicle.availability === 'Under Review' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setMaintenanceVehicle(vehicle)}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+                                title="Send vehicle to maintenance"
+                                aria-label={`Send ${vehicle.name} to maintenance`}
+                              >
+                                <Wrench size={13} />
+                                Maintenance
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleAvailabilityChange(vehicle.id, 'Available')}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                                title="Approve vehicle to Available"
+                                aria-label={`Approve ${vehicle.name}`}
+                              >
+                                <Check size={13} />
+                                Approve
+                              </button>
+                            </>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => setSelectedVehicle(vehicle)}
@@ -1144,6 +1189,37 @@ function Vehicles() {
             </section>
 
             <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5">
+              {selectedVehicle.availability !== 'Maintenance' &&
+                selectedVehicle.availability !== 'Rented' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = selectedVehicle
+                      setSelectedVehicle(null)
+                      setMaintenanceVehicle(target)
+                    }}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+                  >
+                    <Wrench size={14} />
+                    Send to Maintenance
+                  </button>
+                )}
+
+              {selectedVehicle.availability === 'Under Review' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const targetId = selectedVehicle.id
+                    setSelectedVehicle(null)
+                    await handleAvailabilityChange(targetId, 'Available')
+                  }}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  <Check size={14} />
+                  Approve to Available
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -1624,6 +1700,26 @@ function Vehicles() {
           </div>
         </div>
       )}
+
+      <CreateMaintenanceModal
+        isOpen={Boolean(maintenanceVehicle)}
+        initialVehicle={maintenanceVehicle}
+        vehicles={vehicles}
+        onClose={() => setMaintenanceVehicle(null)}
+        onSuccess={async (created) => {
+          const vehicleName = created?.vehicle || maintenanceVehicle?.name || 'Vehicle'
+          setMaintenanceVehicle(null)
+          await Promise.allSettled([
+            syncMaintenance?.(),
+            syncVehicles?.({ force: true }),
+            syncFinance?.(),
+            syncNotifications?.(),
+          ])
+          setNotice(
+            `${vehicleName} moved to Maintenance (${created?.id || 'job created'}) and synced with Finance.`,
+          )
+        }}
+      />
     </section>
   )
 }

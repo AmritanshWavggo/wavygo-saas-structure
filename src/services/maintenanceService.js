@@ -54,6 +54,16 @@ export const maintenanceService = {
   },
 
   /**
+   * Record a payment against a maintenance job (and sync to finance)
+   */
+  async recordPayment(maintenanceId, payload) {
+    return apiFetch(`/maintenance/${encodeURIComponent(maintenanceId)}/payment`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  /**
    * Complete maintenance job and release vehicle back to Available status
    */
   async completeMaintenance(maintenanceId, returnToAvailable = true) {

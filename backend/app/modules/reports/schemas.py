@@ -13,6 +13,9 @@ class ReportSummaryResponse(BaseModel):
     total_vehicles: int
     total_maintenance: int
     total_pending: float
+    total_maintenance_cost: float = 0.0
+    total_expenses: float = 0.0
+    net_revenue: float = 0.0
 
 
 class UtilizationByTypeItem(BaseModel):

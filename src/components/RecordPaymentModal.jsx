@@ -6,7 +6,8 @@ function currency(amount) {
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(amount || 0)
 }
 
@@ -158,9 +159,9 @@ export function RecordPaymentModal({ isOpen, onClose, booking, onSuccess }) {
             <input
               id="payment-amount"
               type="number"
-              step="0.01"
+              step="any"
               min="0.01"
-              max={outstandingAmount || undefined}
+              max={outstandingAmount ? Math.ceil(outstandingAmount * 100) / 100 : undefined}
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               required

@@ -345,16 +345,25 @@ def list_customers(
                     {"$or": [{"tenant_id": str(v_id)}, {"tenant_id": v_id}, {"vendor_id": str(v_id)}, {"vendor_id": v_id}]}
                 )
                 for b in b_cursor:
-                    c_name = b.get("customer")
-                    c_det = b.get("customer_details") or {}
-                    c_phone = str(c_det.get("phone") or b.get("phone") or "").strip()
-                    c_norm = normalize_phone(c_phone) if c_phone else ""
-                    c_email = (c_det.get("email") or b.get("email") or "").strip().lower() or None
-                    if c_name:
+                    try:
+                        c_name = (b.get("customer") or "").strip()
+                        c_det = b.get("customer_details") or {}
+                        c_phone = str(c_det.get("phone") or b.get("phone") or "").strip()
+                        c_norm = normalize_phone(c_phone) if c_phone else ""
+                        c_email = (c_det.get("email") or b.get("email") or "").strip().lower() or None
+                        if not c_name:
+                            continue
+
                         q: dict[str, Any] = {"tenant_id": v_id}
-                        or_conds = []
+                        or_conds: list[dict[str, Any]] = []
+                        if c_det.get("id") and ObjectId.is_valid(str(c_det.get("id"))):
+                            or_conds.append({"_id": ObjectId(str(c_det["id"]))})
                         if c_norm:
                             or_conds.append({"phone_normalized": c_norm})
+                            if len(c_norm) == 10:
+                                or_conds.append({"phone_normalized": f"91{c_norm}"})
+                            elif len(c_norm) == 12 and c_norm.startswith("91"):
+                                or_conds.append({"phone_normalized": c_norm[2:]})
                         if c_phone:
                             or_conds.append({"phone": c_phone})
                         if c_email:
@@ -363,22 +372,39 @@ def list_customers(
                             q["$or"] = or_conds
                         else:
                             q["name"] = c_name
-                        if not collection.find_one(q):
+
+                        existing_doc = collection.find_one(q)
+                        if not existing_doc:
                             now = datetime.now(timezone.utc)
-                            collection.insert_one({
+                            backfill_doc: dict[str, Any] = {
                                 "tenant_id": v_id,
                                 "name": c_name,
-                                "phone": c_phone or "—",
+                                "phone": c_phone or f"N/A-{str(b.get('id') or b.get('_id'))}",
                                 "phone_normalized": c_norm,
-                                "email": c_email,
                                 "status": "Verified",
+                                "phone_verified": bool(c_phone),
+                                "email_verified": bool(c_email),
                                 "bookings": 1,
-                                "active": 1 if b.get("status") == "Active" else 0,
+                                "active": 1 if b.get("status") in ("Active", "Confirmed", "Returned") else 0,
                                 "paid": float(b.get("paid") or 0),
                                 "pending": float(b.get("pending") or 0),
                                 "created_at": now,
                                 "updated_at": now,
-                            })
+                            }
+                            if c_email:
+                                backfill_doc["email"] = c_email
+                            ins = collection.insert_one(backfill_doc)
+                            resolved_id = str(ins.inserted_id)
+                        else:
+                            resolved_id = str(existing_doc["_id"])
+
+                        if c_det.get("id") != resolved_id and not ObjectId.is_valid(str(c_det.get("id") or "")):
+                            database["bookings"].update_one(
+                                {"_id": b["_id"]},
+                                {"$set": {"customer_details.id": resolved_id}},
+                            )
+                    except Exception as row_exc:
+                        logger.debug("Skipping backfill for booking %s: %s", b.get("id"), row_exc)
             except Exception as backfill_exc:
                 logger.debug("Customers backfill from bookings: %s", backfill_exc)
 
@@ -394,88 +420,96 @@ def list_customers(
         items = [serialize_customer(document) for document in documents]
         total = collection.count_documents(tenant_filter)
 
-        # Single aggregation over non-cancelled, non-deleted bookings to compute fresh dues and total collected
+        # Compute fresh bookings, active count, paid, and pending across all bookings for each customer
         database = getattr(collection, "database", None)
         if database is not None and items and hasattr(database, "__getitem__"):
             try:
                 v_id = vendor["_id"]
-                pipeline = [
+                booking_docs = list(database["bookings"].find(
                     {
-                        "$match": {
-                            "$and": [
-                                {"$or": [
-                                    {"tenant_id": str(v_id)},
-                                    {"tenant_id": v_id},
-                                    {"vendor_id": str(v_id)},
-                                    {"vendor_id": v_id},
-                                ]},
-                                {"status": {"$ne": "Cancelled"}},
-                                {"deletedAt": {"$in": [None, False]}},
-                            ]
-                        }
+                        "$and": [
+                            {"$or": [
+                                {"tenant_id": str(v_id)},
+                                {"tenant_id": v_id},
+                                {"vendor_id": str(v_id)},
+                                {"vendor_id": v_id},
+                            ]},
+                            {"deletedAt": {"$in": [None, False]}},
+                        ]
                     },
                     {
-                        "$project": {
-                            "cust_id": {"$ifNull": ["$customer_details.id", ""]},
-                            "cust_phone": {"$ifNull": ["$customer_details.phone", ""]},
-                            "cust_name": {"$ifNull": ["$customer", ""]},
-                            "paid": {"$ifNull": ["$paid", 0.0]},
-                            "total": {"$ifNull": ["$total_amount", 0.0]},
-                        }
+                        "customer_details.id": 1,
+                        "customer_details.phone": 1,
+                        "phone": 1,
+                        "customer": 1,
+                        "status": 1,
+                        "paid": 1,
+                        "total_amount": 1,
                     },
-                    {
-                        "$group": {
-                            "_id": {
-                                "id": "$cust_id",
-                                "name": "$cust_name",
-                                "phone": "$cust_phone",
-                            },
-                            "total_paid": {"$sum": "$paid"},
-                            "total_amount": {"$sum": "$total"},
-                        }
-                    },
-                ]
-                agg_results = list(database["bookings"].aggregate(pipeline))
-                metrics_by_id: dict[str, dict[str, float]] = {}
-                metrics_by_name: dict[str, dict[str, float]] = {}
-                metrics_by_phone: dict[str, dict[str, float]] = {}
+                ))
 
-                for row in agg_results:
-                    info = row["_id"]
-                    cid = str(info.get("id") or "").strip()
-                    cname = str(info.get("name") or "").strip().lower()
-                    cphone = normalize_phone(str(info.get("phone") or ""))
-                    t_paid = round(float(row.get("total_paid", 0.0)), 2)
-                    t_total = round(float(row.get("total_amount", 0.0)), 2)
-                    t_pending = max(0.0, round(t_total - t_paid, 2))
+                def _phone_keys(raw_phone: str) -> list[str]:
+                    norm = normalize_phone(raw_phone or "")
+                    if not norm:
+                        return []
+                    keys = [norm]
+                    if len(norm) == 10:
+                        keys.append(f"91{norm}")
+                    elif len(norm) == 12 and norm.startswith("91"):
+                        keys.append(norm[2:])
+                    return keys
 
-                    val = {
-                        "paid": t_paid,
-                        "pending": t_pending,
-                    }
-                    if cid:
-                        metrics_by_id[cid] = val
-                    if cname:
-                        metrics_by_name[cname] = val
-                    if cphone:
-                        metrics_by_phone[cphone] = val
+                id_idx: dict[str, dict[str, Any]] = {}
+                phone_idx: dict[str, dict[str, Any]] = {}
+                name_idx: dict[str, dict[str, Any]] = {}
+                stats_by_item: dict[str, dict[str, float]] = {}
 
                 for item in items:
-                    item_id = str(item.get("id", "")).strip()
-                    item_name = str(item.get("name", "")).strip().lower()
-                    item_phone = normalize_phone(str(item.get("phone", "")))
+                    iid = str(item.get("id", "")).strip()
+                    stats_by_item[iid] = {"bookings": 0, "active": 0, "paid": 0.0, "total": 0.0}
+                    if iid:
+                        id_idx[iid] = item
+                    for pk in _phone_keys(str(item.get("phone", ""))):
+                        phone_idx.setdefault(pk, item)
+                    iname = str(item.get("name", "")).strip().lower()
+                    if iname:
+                        name_idx.setdefault(iname, item)
 
-                    matched = (
-                        metrics_by_id.get(item_id)
-                        or metrics_by_phone.get(item_phone)
-                        or metrics_by_name.get(item_name)
-                    )
-                    if matched:
-                        item["paid"] = matched["paid"]
-                        item["pending"] = matched["pending"]
-                    else:
-                        item["paid"] = 0.0
-                        item["pending"] = 0.0
+                for b in booking_docs:
+                    b_det = b.get("customer_details") or {}
+                    bcid = str(b_det.get("id") or "").strip()
+                    bphone = str(b_det.get("phone") or b.get("phone") or "").strip()
+                    bname = str(b.get("customer") or "").strip().lower()
+
+                    target_item = id_idx.get(bcid)
+                    if target_item is None:
+                        for pk in _phone_keys(bphone):
+                            if pk in phone_idx:
+                                target_item = phone_idx[pk]
+                                break
+                    if target_item is None and bname:
+                        target_item = name_idx.get(bname)
+                    if target_item is None:
+                        continue
+
+                    tid_key = str(target_item["id"])
+                    bucket = stats_by_item[tid_key]
+                    b_status = str(b.get("status") or "")
+                    bucket["bookings"] += 1
+                    if b_status in ("Active", "Confirmed", "Returned"):
+                        bucket["active"] += 1
+                    if b_status != "Cancelled":
+                        bucket["paid"] += float(b.get("paid") or 0.0)
+                        bucket["total"] += float(b.get("total_amount") or 0.0)
+
+                for item in items:
+                    bucket = stats_by_item[str(item["id"])]
+                    t_paid = round(bucket["paid"], 2)
+                    t_total = round(bucket["total"], 2)
+                    item["bookings"] = int(bucket["bookings"])
+                    item["active"] = int(bucket["active"])
+                    item["paid"] = t_paid
+                    item["pending"] = max(0.0, round(t_total - t_paid, 2))
             except Exception as agg_exc:
                 logger.debug("Non-fatal booking aggregation for customers: %s", agg_exc)
     except PyMongoError:

@@ -292,115 +292,171 @@ class FinanceService:
             return True
         return False
 
+    @staticmethod
+    def _parse_date_ym(raw_date: Optional[str], fallback_iso: Optional[str] = None) -> Optional[tuple[int, int]]:
+        for candidate in (raw_date, fallback_iso):
+            if not candidate:
+                continue
+            s = str(candidate).strip()
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                return (dt.year, dt.month)
+            except Exception:
+                pass
+            for fmt in ("%b %d, %Y", "%Y-%m-%d", "%d %b %Y", "%d-%m-%Y"):
+                try:
+                    dt = datetime.strptime(s[:20], fmt)
+                    return (dt.year, dt.month)
+                except Exception:
+                    continue
+        return None
+
     def get_overview(self, tenant_id: Optional[str] = None) -> FinanceOverviewResponse:
         # 1. Fetch live payments data
         from app.modules.payments.service import payment_service
         all_payments = payment_service.list_payments(limit=1000, tenant_id=tenant_id)
         valid_payments = [p for p in all_payments if p.status in {"Paid", "Partial"}]
 
-        total_rev = sum(p.amount for p in valid_payments)
-        online_rev = sum(p.amount for p in valid_payments if p.method in ["UPI", "Card", "Net Banking"])
-        offline_rev = sum(p.amount for p in valid_payments if p.method in ["Cash", "Bank Transfer"])
+        total_rev = round(sum(float(p.amount or 0.0) for p in valid_payments), 2)
+        online_rev = round(sum(float(p.amount or 0.0) for p in valid_payments if p.method in ["UPI", "Card", "Net Banking"]), 2)
+        offline_rev = round(sum(float(p.amount or 0.0) for p in valid_payments if p.method in ["Cash", "Bank Transfer"]), 2)
 
         # 2. Fetch pending customer dues from bookings
         pending_total = 0.0
         try:
             from app.modules.bookings.service import booking_service
             bookings = booking_service.list_bookings(limit=500, tenant_id=tenant_id)
-            pending_total = sum(b.pending for b in bookings)
+            pending_total = round(sum(float(b.pending or 0.0) for b in bookings if str(b.status).lower() != "cancelled"), 2)
         except Exception:
             pending_total = 0.0
 
         # 3. Fetch fleet maintenance costs
-        maintenance_costs = 0.0
+        maint_records: list[Any] = []
+        maint_costs_from_jobs = 0.0
+        paid_maint_costs = 0.0
         try:
             from app.modules.maintenance.service import maintenance_service
-            maint_records = maintenance_service.list_maintenance(limit=500, tenant_id=tenant_id)
-            maintenance_costs = sum(m.cost for m in maint_records)
+            maint_records = [
+                m for m in maintenance_service.list_maintenance(limit=500, tenant_id=tenant_id)
+                if str(getattr(m, "status", "")).lower() != "cancelled"
+            ]
+            maint_costs_from_jobs = round(sum(float(m.cost or 0.0) for m in maint_records), 2)
+            paid_maint_costs = round(
+                sum(
+                    float(m.paid_amount if getattr(m, "paid_amount", None) is not None else (m.cost if m.payment == "Paid" else 0.0))
+                    for m in maint_records
+                ),
+                2,
+            )
         except Exception:
-            maintenance_costs = 0.0
+            maint_records = []
+            maint_costs_from_jobs = 0.0
+            paid_maint_costs = 0.0
 
-        # 4. Fetch operating expenses
+        # 4. Fetch operating expenses (and avoid double counting maintenance jobs linked via EXP-MT-*)
         expenses = self.list_expenses(limit=1000, tenant_id=tenant_id)
-        operating_expenses = sum(e.amount for e in expenses if e.category != "Maintenance")
-        total_expenses = operating_expenses + maintenance_costs
-
-        estimated_net = total_rev - total_expenses
-        profit_margin = round((estimated_net / total_rev * 100), 1) if total_rev > 0 else 0.0
-
-        # 5. Build Monthly comparison (May–Oct) matching dashboard & finance page
-        monthly_trend = [
-            MonthlyFinanceData(
-                label="May",
-                month_number=5,
-                year=2026,
-                revenue=18.6,
-                expenses=9.2,
-                exact_revenue=18600.0,
-                exact_expenses=9200.0,
-                net_profit=9400.0,
-            ),
-            MonthlyFinanceData(
-                label="Jun",
-                month_number=6,
-                year=2026,
-                revenue=22.9,
-                expenses=12.1,
-                exact_revenue=22900.0,
-                exact_expenses=12100.0,
-                net_profit=10800.0,
-            ),
-            MonthlyFinanceData(
-                label="Jul",
-                month_number=7,
-                year=2026,
-                revenue=19.4,
-                expenses=11.3,
-                exact_revenue=19400.0,
-                exact_expenses=11300.0,
-                net_profit=8100.0,
-            ),
-            MonthlyFinanceData(
-                label="Aug",
-                month_number=8,
-                year=2026,
-                revenue=26.5,
-                expenses=14.2,
-                exact_revenue=26500.0,
-                exact_expenses=14200.0,
-                net_profit=12300.0,
-            ),
-            MonthlyFinanceData(
-                label="Sep",
-                month_number=9,
-                year=2026,
-                revenue=31.7,
-                expenses=16.8,
-                exact_revenue=31700.0,
-                exact_expenses=16800.0,
-                net_profit=14900.0,
-            ),
-            MonthlyFinanceData(
-                label="Oct",
-                month_number=10,
-                year=2026,
-                revenue=round(total_rev / 1000, 1) if total_rev >= 1000 else 35.4,
-                expenses=round(total_expenses / 1000, 1) if total_expenses >= 1000 else 18.2,
-                exact_revenue=total_rev if total_rev > 0 else 35400.0,
-                exact_expenses=total_expenses if total_expenses > 0 else 18200.0,
-                net_profit=estimated_net,
-            ),
-        ]
-
-        # 6. Calculate Category breakdown
-        cat_map: Dict[str, Dict[str, Any]] = {
-            "Maintenance": {"amount": maintenance_costs, "count": 1},
+        linked_maint_ids = {
+            str(getattr(e, "maintenance_id", "") or "").strip()
+            for e in expenses
+            if getattr(e, "maintenance_id", None) or str(e.id).startswith("EXP-MT-")
         }
         for e in expenses:
+            if str(e.id).startswith("EXP-MT-"):
+                linked_maint_ids.add(str(e.id)[4:])
+
+        manual_maint_expenses = [
+            e for e in expenses
+            if e.category == "Maintenance"
+            and not getattr(e, "maintenance_id", None)
+            and not str(e.id).startswith("EXP-MT-")
+        ]
+        manual_maint_total = round(sum(float(e.amount or 0.0) for e in manual_maint_expenses), 2)
+        manual_maint_paid = round(
+            sum(
+                float(e.paid_amount if getattr(e, "paid_amount", None) is not None else (e.amount if e.status == "Paid" else 0.0))
+                for e in manual_maint_expenses
+            ),
+            2,
+        )
+
+        operating_expenses = round(sum(float(e.amount or 0.0) for e in expenses if e.category != "Maintenance"), 2)
+        maintenance_costs = round(maint_costs_from_jobs + manual_maint_total, 2)
+        paid_maintenance_costs = round(paid_maint_costs + manual_maint_paid, 2)
+        pending_maintenance_costs = max(0.0, round(maintenance_costs - paid_maintenance_costs, 2))
+        total_expenses = round(operating_expenses + maintenance_costs, 2)
+
+        estimated_net = round(total_rev - total_expenses, 2)
+        profit_margin = round((estimated_net / total_rev * 100), 1) if total_rev > 0 else 0.0
+
+        # 5. Dynamic last 6 months comparison chart from live payments, expenses, and maintenance
+        now_dt = datetime.now(timezone.utc)
+        months_window: list[tuple[int, int, str]] = []
+        for i in range(5, -1, -1):
+            m = now_dt.month - i
+            y = now_dt.year
+            while m <= 0:
+                m += 12
+                y -= 1
+            label = datetime(y, m, 1, tzinfo=timezone.utc).strftime("%b")
+            months_window.append((y, m, label))
+
+        rev_buckets: dict[tuple[int, int], float] = {(y, m): 0.0 for y, m, _ in months_window}
+        exp_buckets: dict[tuple[int, int], float] = {(y, m): 0.0 for y, m, _ in months_window}
+
+        for p in valid_payments:
+            ym = self._parse_date_ym(getattr(p, "payment_date", None) or getattr(p, "date", None), getattr(p, "created_at", None))
+            if ym and ym in rev_buckets:
+                rev_buckets[ym] += float(p.amount or 0.0)
+
+        for e in expenses:
+            if e.category == "Maintenance" and (getattr(e, "maintenance_id", None) or str(e.id).startswith("EXP-MT-")):
+                continue
+            ym = self._parse_date_ym(getattr(e, "date", None), getattr(e, "created_at", None))
+            if ym and ym in exp_buckets:
+                exp_buckets[ym] += float(e.amount or 0.0)
+
+        for m_rec in maint_records:
+            ym = self._parse_date_ym(getattr(m_rec, "paid_at", None) or getattr(m_rec, "start", None), getattr(m_rec, "created_at", None))
+            if ym and ym in exp_buckets:
+                exp_buckets[ym] += float(m_rec.cost or 0.0)
+
+        # Ensure totals with non-matching legacy dates land in current month rather than dropping silently
+        current_ym = (now_dt.year, now_dt.month)
+        if sum(rev_buckets.values()) == 0 and total_rev > 0 and current_ym in rev_buckets:
+            rev_buckets[current_ym] = total_rev
+        if sum(exp_buckets.values()) == 0 and total_expenses > 0 and current_ym in exp_buckets:
+            exp_buckets[current_ym] = total_expenses
+
+        monthly_trend: List[MonthlyFinanceData] = []
+        for y, m, label in months_window:
+            exact_r = round(rev_buckets[(y, m)], 2)
+            exact_e = round(exp_buckets[(y, m)], 2)
+            monthly_trend.append(
+                MonthlyFinanceData(
+                    label=label,
+                    month_number=m,
+                    year=y,
+                    revenue=round(exact_r / 1000, 2),
+                    expenses=round(exact_e / 1000, 2),
+                    exact_revenue=exact_r,
+                    exact_expenses=exact_e,
+                    net_profit=round(exact_r - exact_e, 2),
+                )
+            )
+
+        # 6. Calculate Category breakdown
+        cat_map: Dict[str, Dict[str, Any]] = {}
+        maint_count = len(maint_records) + len(manual_maint_expenses)
+        if maintenance_costs > 0 or maint_count > 0:
+            cat_map["Maintenance"] = {"amount": maintenance_costs, "count": maint_count}
+
+        for e in expenses:
+            if e.category == "Maintenance":
+                continue
             cat = e.category
             if cat not in cat_map:
                 cat_map[cat] = {"amount": 0.0, "count": 0}
-            cat_map[cat]["amount"] += e.amount
+            cat_map[cat]["amount"] += float(e.amount or 0.0)
             cat_map[cat]["count"] += 1
 
         expense_breakdown: List[CategoryExpenseSummary] = []
@@ -409,7 +465,7 @@ class FinanceService:
             expense_breakdown.append(
                 CategoryExpenseSummary(
                     category=cat_name,
-                    amount=cat_data["amount"],
+                    amount=round(cat_data["amount"], 2),
                     percentage=pct,
                     count=cat_data["count"],
                 )
@@ -423,6 +479,8 @@ class FinanceService:
             total_expenses=total_expenses,
             operating_expenses=operating_expenses,
             maintenance_costs=maintenance_costs,
+            paid_maintenance_costs=paid_maintenance_costs,
+            pending_maintenance_costs=pending_maintenance_costs,
             estimated_net=estimated_net,
             profit_margin_pct=profit_margin,
             comparison_chart=monthly_trend,
@@ -433,8 +491,11 @@ class FinanceService:
 
     def get_cashflow(self, tenant_id: Optional[str] = None) -> CashflowResponse:
         from app.modules.payments.service import payment_service
+        from app.modules.maintenance.service import maintenance_service
+
         payments = payment_service.list_payments(limit=1000, tenant_id=tenant_id)
         expenses = self.list_expenses(limit=1000, tenant_id=tenant_id)
+        maint_records = maintenance_service.list_maintenance(limit=500, tenant_id=tenant_id)
 
         methods = ["UPI", "Cash", "Card", "Bank Transfer"]
         method_map: Dict[str, CashflowMethodSummary] = {
@@ -444,24 +505,51 @@ class FinanceService:
         total_inflow = 0.0
         for p in payments:
             if p.status != "Refunded":
-                total_inflow += p.amount
+                amt = float(p.amount or 0.0)
+                total_inflow += amt
                 m = p.method if p.method in method_map else "UPI"
-                method_map[m].inflow += p.amount
+                method_map[m].inflow += amt
 
         total_outflow = 0.0
+        synced_maint_ids: set[str] = set()
         for e in expenses:
+            if getattr(e, "maintenance_id", None):
+                synced_maint_ids.add(str(e.maintenance_id))
+            elif str(e.id).startswith("EXP-MT-"):
+                synced_maint_ids.add(str(e.id)[4:])
+
             if e.status == "Paid":
-                total_outflow += e.amount
+                out_amt = float(e.amount or 0.0)
+            elif e.status == "Partially Paid":
+                out_amt = float(getattr(e, "paid_amount", 0.0) or 0.0)
+            else:
+                out_amt = 0.0
+
+            if out_amt > 0:
+                total_outflow += out_amt
                 m = e.payment_method if e.payment_method in method_map else "Bank Transfer"
-                method_map[m].outflow += e.amount
+                method_map[m].outflow += out_amt
+
+        # Include paid amounts from legacy maintenance records that don't have a linked EXP-MT-* record
+        for m_rec in maint_records:
+            if str(m_rec.status).lower() == "cancelled" or str(m_rec.id) in synced_maint_ids:
+                continue
+            paid_amt = float(m_rec.paid_amount if getattr(m_rec, "paid_amount", None) is not None else (m_rec.cost if m_rec.payment == "Paid" else 0.0))
+            if paid_amt > 0:
+                total_outflow += paid_amt
+                pm = (getattr(m_rec, "payment_method", None) or "Cash")
+                pm = pm if pm in method_map else "Cash"
+                method_map[pm].outflow += paid_amt
 
         for m in methods:
-            method_map[m].net = method_map[m].inflow - method_map[m].outflow
+            method_map[m].inflow = round(method_map[m].inflow, 2)
+            method_map[m].outflow = round(method_map[m].outflow, 2)
+            method_map[m].net = round(method_map[m].inflow - method_map[m].outflow, 2)
 
         return CashflowResponse(
-            total_inflow=total_inflow,
-            total_outflow=total_outflow,
-            net_cashflow=total_inflow - total_outflow,
+            total_inflow=round(total_inflow, 2),
+            total_outflow=round(total_outflow, 2),
+            net_cashflow=round(total_inflow - total_outflow, 2),
             by_method=method_map,
         )
 
@@ -470,15 +558,15 @@ class FinanceService:
         expenses = self.list_expenses(limit=1000, tenant_id=tenant_id)
 
         # Categorize operational expenses
-        hub_rent = sum(e.amount for e in expenses if "rent" in e.category.lower() or "hub" in e.category.lower())
-        salaries = sum(e.amount for e in expenses if "salar" in e.category.lower() or "staff" in e.category.lower())
-        fuel = sum(e.amount for e in expenses if "fuel" in e.category.lower() or "battery" in e.category.lower())
-        insurance = sum(e.amount for e in expenses if "insurance" in e.category.lower() or "tax" in e.category.lower())
-        other = sum(e.amount for e in expenses if e.category.lower() not in ["maintenance", "staff salaries", "rent & operations", "fuel", "insurance & taxes"])
+        hub_rent = round(sum(float(e.amount or 0.0) for e in expenses if "rent" in e.category.lower() or "hub" in e.category.lower()), 2)
+        salaries = round(sum(float(e.amount or 0.0) for e in expenses if "salar" in e.category.lower() or "staff" in e.category.lower()), 2)
+        fuel = round(sum(float(e.amount or 0.0) for e in expenses if "fuel" in e.category.lower() or "battery" in e.category.lower()), 2)
+        insurance = round(sum(float(e.amount or 0.0) for e in expenses if "insurance" in e.category.lower() or "tax" in e.category.lower()), 2)
+        other = round(sum(float(e.amount or 0.0) for e in expenses if e.category.lower() not in ["maintenance", "staff salaries", "rent & operations", "fuel", "insurance & taxes"]), 2)
 
         gross_rev = overview.total_revenue
         total_opex = overview.total_expenses
-        net_inc = gross_rev - total_opex
+        net_inc = round(gross_rev - total_opex, 2)
         margin = round((net_inc / gross_rev * 100), 1) if gross_rev > 0 else 0.0
 
         return PnLStatementResponse(
@@ -487,11 +575,11 @@ class FinanceService:
             other_income=0.0,
             total_revenue=gross_rev,
             fleet_maintenance_costs=overview.maintenance_costs,
-            hub_rent_and_operations=hub_rent or 35000.0,
-            staff_salaries=salaries or 50000.0,
-            fuel_and_logistics=fuel or 4800.0,
-            insurance_and_compliance=insurance or 8400.0,
-            other_expenses=other or 3600.0,
+            hub_rent_and_operations=hub_rent,
+            staff_salaries=salaries,
+            fuel_and_logistics=fuel,
+            insurance_and_compliance=insurance,
+            other_expenses=other,
             total_operating_expenses=total_opex,
             net_operating_income=net_inc,
             operating_margin_pct=margin,

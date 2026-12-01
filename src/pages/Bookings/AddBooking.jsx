@@ -412,6 +412,9 @@ function AddBooking() {
             paid: result.paid,
             pending: result.pending,
             status: 'Verified',
+            phone_verified: true,
+            email_verified: Boolean(custEmail),
+            backendSynced: Boolean(result.customer_details?.id && /^[0-9a-fA-F]{24}$/.test(result.customer_details.id)),
           })
         }
 
@@ -854,7 +857,7 @@ function AddBooking() {
                   <BookingField label="Pickup / Handover location" name="pickupLocation" value={rental.pickupLocation} onChange={(value) => updateRental('pickupLocation', value)} error={errors.pickupLocation} placeholder={selectedVehicle?.location || 'e.g. Store Desk, Indiranagar'} required />
                 </div>
                 <div className="sm:col-span-2">
-                  <BookingField label="Discount amount (₹)" name="discount" type="number" value={rental.discount} onChange={(value) => updateRental('discount', value)} min="0" step="100" placeholder="0" />
+                  <BookingField label="Discount amount (₹)" name="discount" type="number" value={rental.discount} onChange={(value) => updateRental('discount', value)} min="0" step="any" placeholder="0" />
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block">
@@ -911,7 +914,8 @@ function AddBooking() {
                     <input
                       type="number"
                       min="0"
-                      max={totalAmount}
+                      step="any"
+                      max={Math.ceil(totalAmount * 100) / 100}
                       value={payment.paidAmount}
                       onChange={(e) => setPayment((current) => ({ ...current, paidAmount: e.target.value }))}
                       className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-8 pr-3.5 text-sm text-slate-800 outline-none transition focus:border-emerald-500 focus:ring-3 focus:ring-emerald-100"

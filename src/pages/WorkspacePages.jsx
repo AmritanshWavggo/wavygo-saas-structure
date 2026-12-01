@@ -45,6 +45,11 @@ import { vehicleService } from '../services/vehicleService.js'
 import { RecordPaymentModal } from '../components/RecordPaymentModal.jsx'
 import { BookingLifecycleDialog } from '../components/BookingLifecycleDialogs.jsx'
 import {
+  CreateMaintenanceModal,
+  MaintenancePaymentModal,
+  UpdateMaintenanceModal,
+} from '../components/MaintenanceModals.jsx'
+import {
   BarChart,
   Button,
   Card,
@@ -79,7 +84,7 @@ function BookingStatusBadge({ status }) {
 }
 
 const currency = (amount) =>
-  `₹${Number(amount || 0).toLocaleString('en-IN')}`
+  `₹${Number(amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
 
 function nextId(prefix, records) {
   // Continue the largest existing numeric suffix so inserted demo rows receive unique IDs.
@@ -1435,6 +1440,8 @@ function Customers() {
                 phone: values.phone,
                 email: values.email || null,
                 status: values.status,
+                phone_verified: Boolean(values.phone_verified),
+                email_verified: Boolean(values.email_verified),
               })
               if (syncCustomers) await syncCustomers()
             }
@@ -1449,28 +1456,18 @@ function Customers() {
         <AddCustomerModal
           onClose={() => setShowForm(false)}
           onSave={async (values) => {
-            try {
-              const res = await customerService.createCustomer(values)
-              if (syncCustomers) await syncCustomers()
-              else {
-                addRecord('customers', {
-                  ...values,
-                  id: res?.id || nextId('CU', customers),
-                  bookings: 0,
-                  active: 0,
-                  paid: 0,
-                  pending: 0,
-                  backendSynced: true,
-                })
-              }
-            } catch (err) {
+            const res = await customerService.createCustomer(values)
+            if (syncCustomers) {
+              await syncCustomers()
+            } else {
               addRecord('customers', {
                 ...values,
-                id: nextId('CU', customers),
+                id: res?.id || nextId('CU', customers),
                 bookings: 0,
                 active: 0,
                 paid: 0,
                 pending: 0,
+                backendSynced: true,
               })
             }
             setNotice(`Customer "${values.name}" created successfully with status ${values.status}!`)
@@ -1740,7 +1737,7 @@ function ReturnBikeModal({ booking, onClose, onCompleted }) {
 }
 
 function Bookings() {
-  const { bookings, vehicles, customers, currentDemoUser, updateRecord, createDemoBooking, cancelDemoBooking, syncOfflineBookings, syncPayments, syncCustomers, syncVehicles } = useDemoData()
+  const { bookings, vehicles, customers, currentDemoUser, updateRecord, createDemoBooking, cancelDemoBooking, syncOfflineBookings, syncPayments, syncCustomers, syncVehicles, syncFinance } = useDemoData()
   const [query, setQuery] = useState('')
   const [tab, setTab] = useState('All')
   const [selected, setSelected] = useState(null)
@@ -1785,6 +1782,7 @@ function Bookings() {
     if (syncCustomers) await syncCustomers()
     if (syncVehicles) await syncVehicles({ force: true })
     if (syncPayments) await syncPayments()
+    if (syncFinance) await syncFinance()
   }
 
   return (
@@ -1947,9 +1945,11 @@ function Payments() {
     payments = [],
     bookings = [],
     expenses = [],
+    maintenance = [],
     financeOverview,
     syncPayments,
     syncFinance,
+    syncMaintenance,
     syncOfflineBookings,
     addRecord,
     updateRecord,
@@ -2001,7 +2001,16 @@ function Payments() {
     .filter((p) => p.status !== 'Refunded' && (p.method === 'Cash' || p.method === 'Bank Transfer'))
     .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0)
 
-  const totalExpenses = expenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+  const nonMaintLinkedExpenses = expenses
+    .filter((e) => !e.maintenance_id && !String(e.id || '').startsWith('EXP-MT-'))
+    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+
+  const totalMaintenanceCost = maintenance.reduce((sum, m) => sum + (Number(m.cost) || 0), 0)
+  const totalMaintenancePaid = maintenance.reduce(
+    (sum, m) => sum + Number(m.paid_amount ?? (m.payment === 'Paid' ? m.cost : 0) ?? 0),
+    0,
+  )
+  const totalExpenses = nonMaintLinkedExpenses + totalMaintenanceCost
 
   const pendingTotal = bookings.reduce((sum, b) => sum + (Number(b.pending) || 0), 0)
 
@@ -2036,10 +2045,19 @@ function Payments() {
       }
     })
     expenses.forEach((e) => {
+      if (e.maintenance_id || String(e.id || '').startsWith('EXP-MT-')) return
       const eDate = e.date ? new Date(e.date) : null
       if (eDate && !isNaN(eDate.getTime())) {
         const match = last6.find((m) => m.year === eDate.getFullYear() && m.month === eDate.getMonth())
         if (match) match.expenses += Number(e.amount || 0)
+      }
+    })
+    maintenance.forEach((m) => {
+      const mDateStr = m.start || (m.created_at ? String(m.created_at).slice(0, 10) : null)
+      const mDate = mDateStr ? new Date(mDateStr) : null
+      if (mDate && !isNaN(mDate.getTime())) {
+        const match = last6.find((item) => item.year === mDate.getFullYear() && item.month === mDate.getMonth())
+        if (match) match.expenses += Number(m.cost || 0)
       }
     })
     const totalRev = last6.reduce((sum, m) => sum + m.revenue, 0)
@@ -2055,12 +2073,24 @@ function Payments() {
       revenue: Math.round(r / 1000) || (r > 0 ? 1 : 0),
       expenses: Math.round(e / 1000) || (e > 0 ? 1 : 0),
     }))
-  }, [financeOverview?.comparison_chart, payments, expenses, revenue, totalExpenses])
+  }, [financeOverview?.comparison_chart, payments, expenses, maintenance, revenue, totalExpenses])
 
-  const filtered = payments.filter((payment) =>
-    `${payment.id} ${payment.booking} ${payment.customer} ${payment.method}`.toLowerCase().includes(query.toLowerCase())
-    && (tab === 'All' || payment.status === tab),
-  ).filter((payment) => dateRange === 'All time' || (payment.date && (payment.date.includes('2026') || payment.date.includes('Oct'))))
+  const filtered = payments
+    .filter((payment) =>
+      `${payment.id} ${payment.booking} ${payment.customer} ${payment.method}`.toLowerCase().includes(query.toLowerCase())
+      && (tab === 'All' || payment.status === tab),
+    )
+    .filter((payment) => {
+      if (dateRange === 'All time') return true
+      const parsed = payment.date ? new Date(payment.date) : null
+      if (!parsed || Number.isNaN(parsed.getTime())) return true
+      const now = new Date()
+      const target =
+        dateRange === 'Last month'
+          ? new Date(now.getFullYear(), now.getMonth() - 1, 1)
+          : new Date(now.getFullYear(), now.getMonth(), 1)
+      return parsed.getFullYear() === target.getFullYear() && parsed.getMonth() === target.getMonth()
+    })
 
   const filteredExpenses = expenses.filter((e) =>
     `${e.id} ${e.category} ${e.title} ${e.payee || ''} ${e.reference || ''}`.toLowerCase().includes(query.toLowerCase())
@@ -2088,6 +2118,7 @@ function Payments() {
   useEffect(() => {
     syncPayments?.()
     syncFinance?.()
+    syncMaintenance?.()
     syncOfflineBookings?.()
   }, [])
 
@@ -2097,6 +2128,7 @@ function Payments() {
       await Promise.allSettled([
         syncPayments ? syncPayments() : Promise.resolve(),
         syncFinance ? syncFinance() : Promise.resolve(),
+        syncMaintenance ? syncMaintenance() : Promise.resolve(),
         syncOfflineBookings ? syncOfflineBookings() : Promise.resolve(),
       ])
     } finally {
@@ -2155,16 +2187,24 @@ function Payments() {
     }
   }
 
-  async function handleDeleteExpense(expenseId) {
-    if (!window.confirm(`Are you sure you want to delete expense ${expenseId}?`)) return
+  async function handleDeleteExpense(expenseRow) {
+    const expenseId = typeof expenseRow === 'string' ? expenseRow : expenseRow?.id
+    if (!expenseId) return
+    const isLinkedMaint =
+      Boolean(expenseRow?.maintenance_id) || String(expenseId).startsWith('EXP-MT-')
+    const confirmMsg = isLinkedMaint
+      ? `Expense ${expenseId} is synced from maintenance (${expenseRow?.maintenance_id || 'job'}). Delete this expense ledger entry?`
+      : `Are you sure you want to delete expense ${expenseId}?`
+    if (!window.confirm(confirmMsg)) return
     try {
       await financeService.deleteExpense(expenseId)
       if (deleteRecord) {
         deleteRecord('expenses', expenseId)
       }
-      if (syncFinance) {
-        await syncFinance()
-      }
+      await Promise.allSettled([
+        syncFinance ? syncFinance() : Promise.resolve(),
+        syncMaintenance ? syncMaintenance() : Promise.resolve(),
+      ])
     } catch (err) {
       alert(`Delete failed: ${err.message || 'Error occurred'}`)
     }
@@ -2206,6 +2246,10 @@ function Payments() {
 
       if (syncPayments) {
         await syncPayments()
+      }
+
+      if (syncFinance) {
+        await syncFinance()
       }
 
       if (formBooking && syncOfflineBookings) {
@@ -2250,6 +2294,9 @@ function Payments() {
       }
       if (syncPayments) {
         await syncPayments()
+      }
+      if (syncFinance) {
+        await syncFinance()
       }
       setSelected((prev) => (prev && prev.id === paymentId ? { ...prev, status: 'Refunded' } : prev))
     } catch (err) {
@@ -2327,17 +2374,59 @@ function Payments() {
           <h2 className="text-sm font-semibold text-slate-900">Finance snapshot</h2>
           <p className="mt-1 text-xs text-slate-500">Live collections & net earnings</p>
           <div className="mt-4 space-y-3">
-            {[
-              ['Current collections', currency(financeOverview?.total_revenue ?? revenue), 'text-emerald-700'],
-              ['Operating expenses', currency(financeOverview?.operating_expenses ?? totalExpenses), 'text-slate-800'],
-              ['Maintenance costs', currency(financeOverview?.maintenance_costs ?? 0), 'text-slate-800'],
-              ['Estimated net', currency(financeOverview?.estimated_net ?? Math.max(0, (financeOverview?.total_revenue ?? revenue) - totalExpenses)), 'text-emerald-700'],
-            ].map(([label, amount, tone]) => (
-              <div key={label} className="flex justify-between border-b border-slate-100 pb-2.5 text-xs last:border-0">
-                <span className="text-slate-500">{label}</span>
-                <span className={`font-semibold ${tone}`}>{amount}</span>
-              </div>
-            ))}
+            {(() => {
+              const collected = financeOverview?.total_revenue ?? revenue
+              const operating = financeOverview?.operating_expenses ?? nonMaintLinkedExpenses
+              const maintTotal = financeOverview?.maintenance_costs ?? totalMaintenanceCost
+              const maintPaid = financeOverview?.paid_maintenance_costs ?? totalMaintenancePaid
+              const maintPending =
+                financeOverview?.pending_maintenance_costs ?? Math.max(0, maintTotal - maintPaid)
+              const netVal =
+                financeOverview?.estimated_net ?? collected - (operating + maintTotal)
+              return [
+                {
+                  label: 'Current collections',
+                  amount: currency(collected),
+                  tone: 'text-emerald-700',
+                },
+                {
+                  label: 'Operating expenses',
+                  amount: currency(operating),
+                  tone: 'text-slate-800',
+                },
+                {
+                  label: 'Maintenance costs',
+                  amount: currency(maintTotal),
+                  sub:
+                    maintTotal > 0
+                      ? `Paid ${currency(maintPaid)}${maintPending > 0 ? ` · Pending ${currency(maintPending)}` : ''}`
+                      : null,
+                  tone: maintPending > 0 ? 'text-amber-700' : 'text-slate-800',
+                },
+                {
+                  label: 'Estimated net',
+                  amount: currency(netVal),
+                  sub:
+                    financeOverview?.profit_margin_pct !== undefined && collected > 0
+                      ? `${financeOverview.profit_margin_pct}% margin`
+                      : null,
+                  tone: netVal < 0 ? 'text-rose-600' : 'text-emerald-700',
+                },
+              ].map((row) => (
+                <div
+                  key={row.label}
+                  className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5 text-xs last:border-0"
+                >
+                  <div>
+                    <span className="text-slate-500">{row.label}</span>
+                    {row.sub && (
+                      <span className="mt-0.5 block text-[10px] text-slate-400">{row.sub}</span>
+                    )}
+                  </div>
+                  <span className={`font-semibold ${row.tone}`}>{row.amount}</span>
+                </div>
+              ))
+            })()}
           </div>
         </Card>
       </div>
@@ -2460,6 +2549,12 @@ function Payments() {
                     <div>
                       <span className="font-medium text-slate-900">{row.title}</span>
                       {row.payee && <span className="mt-0.5 block text-[11px] text-slate-400">Payee: {row.payee}</span>}
+                      {(row.maintenance_id || String(row.id || '').startsWith('EXP-MT-')) && (
+                        <span className="mt-1 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 ring-1 ring-amber-200/70">
+                          <Wrench size={10} />
+                          Maintenance{row.maintenance_id ? ` · ${row.maintenance_id}` : ''}
+                        </span>
+                      )}
                     </div>
                   ),
                 },
@@ -2477,7 +2572,16 @@ function Payments() {
                 {
                   key: 'amount',
                   label: 'Amount',
-                  render: (row) => <span className="font-semibold text-rose-600">- {currency(row.amount)}</span>,
+                  render: (row) => (
+                    <div>
+                      <span className="font-semibold text-rose-600">- {currency(row.amount)}</span>
+                      {row.status === 'Partially Paid' && Number(row.paid_amount || 0) > 0 && (
+                        <span className="mt-0.5 block text-[10px] text-slate-400">
+                          Paid: {currency(row.paid_amount)}
+                        </span>
+                      )}
+                    </div>
+                  ),
                 },
                 {
                   key: 'status',
@@ -2492,7 +2596,7 @@ function Payments() {
                       <Button
                         variant="quiet"
                         className="min-h-8 px-2 text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                        onClick={() => handleDeleteExpense(row.id)}
+                        onClick={() => handleDeleteExpense(row)}
                       >
                         <Trash2 size={14} />
                       </Button>
@@ -2580,7 +2684,7 @@ function Payments() {
                 </label>
                 <input
                   type="number"
-                  min="1"
+                  min="0.01"
                   step="any"
                   required
                   value={formAmount}
@@ -2711,7 +2815,7 @@ function Payments() {
                 </label>
                 <input
                   type="number"
-                  min="1"
+                  min="0.01"
                   step="any"
                   required
                   value={expAmount}
@@ -3617,132 +3721,431 @@ function Documents() {
 }
 
 function Maintenance() {
-  const { maintenance, vehicles = [], syncMaintenance, syncVehicles } = useDemoData()
+  const {
+    maintenance = [],
+    vehicles = [],
+    syncMaintenance,
+    syncVehicles,
+    syncFinance,
+    syncNotifications,
+  } = useDemoData()
   const [tab, setTab] = useState('All')
   const [showForm, setShowForm] = useState(false)
   const [selected, setSelected] = useState(null)
+  const [paymentTarget, setPaymentTarget] = useState(null)
+  const [updateTarget, setUpdateTarget] = useState(null)
   const [query, setQuery] = useState('')
   const [isSyncing, setIsSyncing] = useState(false)
+  const [notice, setNotice] = useState('')
+
+  async function syncAllMaintenanceState() {
+    await Promise.allSettled([
+      syncMaintenance ? syncMaintenance() : Promise.resolve(),
+      syncVehicles ? syncVehicles({ force: true }) : Promise.resolve(),
+      syncFinance ? syncFinance() : Promise.resolve(),
+      syncNotifications ? syncNotifications() : Promise.resolve(),
+    ])
+  }
 
   useEffect(() => {
-    syncMaintenance?.()
-    syncVehicles?.()
+    syncAllMaintenanceState()
   }, [])
 
   async function handleRefresh() {
     setIsSyncing(true)
     try {
-      if (syncMaintenance) await syncMaintenance()
-      if (syncVehicles) await syncVehicles()
+      await syncAllMaintenanceState()
     } finally {
       setIsSyncing(false)
     }
   }
 
-  const filtered = maintenance.filter((record) =>
-    (tab === 'All' || record.status === tab)
-    && `${record.vehicle} ${record.type} ${record.id}`.toLowerCase().includes(query.toLowerCase()),
+  const openJobs = maintenance.filter(
+    (item) => item.status === 'Ongoing' || item.status === 'Pending',
+  ).length
+  const completedJobs = maintenance.filter((item) => item.status === 'Completed').length
+  const totalCost = maintenance.reduce((sum, item) => sum + Number(item.cost || 0), 0)
+  const totalPaid = maintenance.reduce(
+    (sum, item) =>
+      sum + Number(item.paid_amount ?? (item.payment === 'Paid' ? item.cost : 0) ?? 0),
+    0,
+  )
+  const totalPending = maintenance.reduce((sum, item) => {
+    const c = Number(item.cost || 0)
+    const p = Number(item.paid_amount ?? (item.payment === 'Paid' ? c : 0) ?? 0)
+    return sum + Math.max(0, c - p)
+  }, 0)
+
+  const filtered = maintenance.filter(
+    (record) =>
+      (tab === 'All' || record.status === tab) &&
+      `${record.vehicle} ${record.registration || ''} ${record.type} ${record.damage_details || record.issue || ''} ${record.mechanic_name || ''} ${record.id}`
+        .toLowerCase()
+        .includes(query.toLowerCase()),
   )
 
   return (
     <div>
       <PageHeader
         title="Maintenance"
-        description="Schedule service and keep track of fleet health and costs."
+        description="Log vehicle repairs, update service progress, and settle workshop payments synced directly with Revenue & Finance."
         action={
           <div className="flex items-center gap-2">
             <Button variant="quiet" onClick={handleRefresh} disabled={isSyncing}>
               <RefreshCw size={15} className={isSyncing ? 'animate-spin' : ''} />
               {isSyncing ? 'Syncing...' : 'Sync backend'}
             </Button>
-            <Button onClick={() => setShowForm(true)}><Plus size={16} />Add maintenance</Button>
+            <Button onClick={() => setShowForm(true)}>
+              <Plus size={16} />
+              Add maintenance
+            </Button>
           </div>
         }
       />
-      <div className="mb-5 grid grid-cols-2 gap-3 xl:grid-cols-3">
-        <MetricCard label="Open jobs" value={maintenance.filter((item) => item.status === 'Ongoing').length} icon={Wrench} tone="blue" />
-        <MetricCard label="Completed this month" value={maintenance.filter((item) => item.status === 'Completed').length} icon={Check} />
-        <MetricCard label="Maintenance costs" value={currency(maintenance.reduce((sum, item) => sum + Number(item.cost || 0), 0))} icon={BadgeIndianRupee} tone="amber" />
+
+      {notice && (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="rounded-lg p-1 text-emerald-700 hover:bg-emerald-100"
+            aria-label="Dismiss maintenance notification"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      <div className="mb-5 grid grid-cols-2 gap-3 xl:grid-cols-4">
+        <MetricCard
+          label="Open jobs"
+          value={openJobs}
+          caption="Pending & ongoing repairs"
+          icon={Wrench}
+          tone="blue"
+        />
+        <MetricCard
+          label="Completed jobs"
+          value={completedJobs}
+          caption="Finished service tickets"
+          icon={Check}
+          tone="green"
+        />
+        <MetricCard
+          label="Total maintenance cost"
+          value={currency(totalCost)}
+          caption={`Paid ${currency(totalPaid)}`}
+          icon={BadgeIndianRupee}
+          tone="amber"
+        />
+        <MetricCard
+          label="Pending dues"
+          value={currency(totalPending)}
+          caption="Unpaid workshop balance"
+          icon={Wallet}
+          tone={totalPending > 0 ? 'red' : 'green'}
+        />
       </div>
+
       <Card className="overflow-hidden">
-        <Tabs items={['All', 'Ongoing', 'Completed']} value={tab} onChange={setTab} />
-        <div className="p-4 sm:p-5"><SearchField value={query} onChange={setQuery} placeholder="Search vehicle or maintenance…" /></div>
+        <Tabs items={['All', 'Pending', 'Ongoing', 'Completed', 'Cancelled']} value={tab} onChange={setTab} />
+        <div className="p-4 sm:p-5">
+          <SearchField
+            value={query}
+            onChange={setQuery}
+            placeholder="Search vehicle, registration, repair issue, workshop, or ID…"
+          />
+        </div>
         <DataTable
           rows={filtered}
           emptyTitle="No maintenance records found"
-          emptyText="Click 'Add maintenance' to schedule vehicle repairs or maintenance."
+          emptyText="Send a vehicle from Under Review / Fleet or click 'Add maintenance' to create a repair job."
           columns={[
-          { key: 'vehicle', label: 'Vehicle', render: (row) => <button type="button" onClick={() => setSelected(row)} className="text-left font-medium text-slate-800 hover:text-emerald-800">{row.vehicle}<span className="mt-1 block text-[11px] font-normal text-slate-400">{row.id} · {row.type}</span></button> },
-          { key: 'start', label: 'Started' }, { key: 'expected', label: 'Expected completion' },
-          { key: 'cost', label: 'Cost', render: (row) => currency(row.cost) },
-          { key: 'payment', label: 'Payment', render: (row) => <StatusBadge status={row.payment} /> },
-          { key: 'status', label: 'Work status', render: (row) => <StatusBadge status={row.status} /> },
-          { key: 'action', label: '', render: (row) => (
-            <div className="flex gap-1">
-              <Button variant="quiet" className="min-h-8 px-2.5" onClick={() => setSelected(row)}>History</Button>
-              {row.status === 'Ongoing' && (
-                // FIX: Complete maintenance via backend and refresh live vehicle state instead of local mutation
-                <Button variant="quiet" className="min-h-8 px-2.5 text-emerald-700 hover:bg-emerald-50" onClick={async () => {
-                  try {
-                    await maintenanceService.completeMaintenance(row.id)
-                    if (syncMaintenance) await syncMaintenance()
-                    if (syncVehicles) await syncVehicles({ force: true })
-                    else updateRecord('maintenance', row.id, { status: 'Completed' })
-                  } catch {
-                    updateRecord('maintenance', row.id, { status: 'Completed' })
-                  }
-                }}>
-                  Complete
+            {
+              key: 'vehicle',
+              label: 'Vehicle',
+              render: (row) => (
+                <button
+                  type="button"
+                  onClick={() => setSelected(row)}
+                  className="text-left font-medium text-slate-800 hover:text-emerald-800"
+                >
+                  {row.vehicle}
+                  <span className="mt-0.5 block text-[11px] font-normal text-slate-400">
+                    {row.id}
+                    {row.registration ? ` · ${row.registration}` : ''}
+                  </span>
+                </button>
+              ),
+            },
+            {
+              key: 'type',
+              label: 'Issue & Workshop',
+              render: (row) => (
+                <div className="max-w-[230px]">
+                  <p className="text-xs font-medium text-slate-800">{row.type}</p>
+                  {(row.damage_details || row.issue) && (
+                    <p className="mt-0.5 truncate text-[11px] text-slate-500" title={row.damage_details || row.issue}>
+                      {row.damage_details || row.issue}
+                    </p>
+                  )}
+                  {row.mechanic_name && (
+                    <p className="mt-0.5 text-[10px] text-slate-400">Workshop: {row.mechanic_name}</p>
+                  )}
+                </div>
+              ),
+            },
+            {
+              key: 'start',
+              label: 'Schedule',
+              render: (row) => (
+                <div className="text-xs text-slate-600">
+                  <span>{row.start || '—'}</span>
+                  <span className="mt-0.5 block text-[11px] text-slate-400">
+                    Due: {row.expected || 'TBD'}
+                  </span>
+                </div>
+              ),
+            },
+            {
+              key: 'cost',
+              label: 'Cost & Paid',
+              render: (row) => {
+                const cost = Number(row.cost || 0)
+                const paid = Number(
+                  row.paid_amount ?? (row.payment === 'Paid' ? cost : 0) ?? 0,
+                )
+                const due = Math.max(0, cost - paid)
+                return (
+                  <div className="text-xs">
+                    <span className="font-semibold text-slate-900">{currency(cost)}</span>
+                    <span className="mt-0.5 block text-[11px] text-slate-500">
+                      Paid: {currency(paid)}
+                      {due > 0 && (
+                        <span className="ml-1 font-medium text-amber-700">· Due {currency(due)}</span>
+                      )}
+                    </span>
+                  </div>
+                )
+              },
+            },
+            {
+              key: 'payment',
+              label: 'Payment',
+              render: (row) => (
+                <div>
+                  <StatusBadge status={row.payment || 'Pending'} />
+                  {row.payment_method && (
+                    <span className="mt-1 block text-[10px] text-slate-400">{row.payment_method}</span>
+                  )}
+                </div>
+              ),
+            },
+            {
+              key: 'status',
+              label: 'Work status',
+              render: (row) => <StatusBadge status={row.status || 'Ongoing'} />,
+            },
+            {
+              key: 'action',
+              label: '',
+              render: (row) => (
+                <div className="flex flex-wrap justify-end gap-1.5">
+                  {(row.payment !== 'Paid' || Number(row.cost || 0) === 0) && (
+                    <Button
+                      variant="secondary"
+                      className="min-h-8 px-2.5 text-emerald-700"
+                      onClick={() => setPaymentTarget(row)}
+                    >
+                      Record payment
+                    </Button>
+                  )}
+                  <Button
+                    variant="quiet"
+                    className="min-h-8 px-2.5"
+                    onClick={() => setUpdateTarget(row)}
+                  >
+                    Update
+                  </Button>
+                  <Button
+                    variant="quiet"
+                    className="min-h-8 px-2.5"
+                    onClick={() => setSelected(row)}
+                  >
+                    Details
+                  </Button>
+                </div>
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      <CreateMaintenanceModal
+        isOpen={showForm}
+        vehicles={vehicles}
+        onClose={() => setShowForm(false)}
+        onSuccess={async (created) => {
+          setShowForm(false)
+          await syncAllMaintenanceState()
+          setNotice(
+            `Maintenance job ${created?.id || ''} created for ${created?.vehicle || 'vehicle'} and synced with Finance.`,
+          )
+        }}
+      />
+
+      <MaintenancePaymentModal
+        record={paymentTarget}
+        onClose={() => setPaymentTarget(null)}
+        onSuccess={async (updated) => {
+          setPaymentTarget(null)
+          await syncAllMaintenanceState()
+          if (selected?.id && updated?.id === selected.id) {
+            setSelected(updated)
+          }
+          setNotice(
+            `Payment updated for ${updated?.vehicle || 'maintenance job'} (${updated?.payment || 'Paid'}) and synced with Finance.`,
+          )
+        }}
+      />
+
+      <UpdateMaintenanceModal
+        record={updateTarget}
+        onClose={() => setUpdateTarget(null)}
+        onSuccess={async (updated) => {
+          setUpdateTarget(null)
+          await syncAllMaintenanceState()
+          if (selected?.id && updated?.id === selected.id) {
+            setSelected(updated)
+          }
+          setNotice(
+            `Updated ${updated?.id || 'maintenance job'} for ${updated?.vehicle || 'vehicle'} (${updated?.status || 'Updated'}).`,
+          )
+        }}
+      />
+
+      {selected && (() => {
+        const selectedCost = Number(selected.cost || 0)
+        const selectedPaid = Number(
+          selected.paid_amount ?? (selected.payment === 'Paid' ? selectedCost : 0) ?? 0,
+        )
+        const selectedDue = Math.max(0, selectedCost - selectedPaid)
+        const historyList = Array.isArray(selected.payment_history) ? selected.payment_history : []
+        return (
+          <Modal
+            title={`Maintenance Details · ${selected.vehicle}`}
+            onClose={() => setSelected(null)}
+            footer={
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="secondary" onClick={() => setSelected(null)}>
+                  Close
                 </Button>
+                {(selected.payment !== 'Paid' || selectedCost === 0) && (
+                  <Button
+                    variant="secondary"
+                    className="text-emerald-700"
+                    onClick={() => {
+                      const target = selected
+                      setSelected(null)
+                      setPaymentTarget(target)
+                    }}
+                  >
+                    Record Payment
+                  </Button>
+                )}
+                <Button
+                  onClick={() => {
+                    const target = selected
+                    setSelected(null)
+                    setUpdateTarget(target)
+                  }}
+                >
+                  Update Status
+                </Button>
+              </div>
+            }
+          >
+            <div className="space-y-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-3.5">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">
+                    {selected.vehicle} {selected.registration ? `(${selected.registration})` : ''}
+                  </p>
+                  <p className="mt-0.5 text-slate-500">
+                    {selected.id} · {selected.type}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <StatusBadge status={selected.payment || 'Pending'} />
+                  <StatusBadge status={selected.status || 'Ongoing'} />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <p className="text-[11px] text-slate-400">Total Bill / Cost</p>
+                  <p className="mt-1 text-sm font-semibold text-slate-900">{currency(selectedCost)}</p>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
+                  <p className="text-[11px] text-emerald-700">Paid So Far</p>
+                  <p className="mt-1 text-sm font-semibold text-emerald-800">{currency(selectedPaid)}</p>
+                </div>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                  <p className="text-[11px] text-amber-700">Balance Due</p>
+                  <p className="mt-1 text-sm font-semibold text-amber-800">{currency(selectedDue)}</p>
+                </div>
+              </div>
+
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                {[
+                  ['Damage / Issue Details', selected.damage_details || selected.issue || '—'],
+                  ['Workshop / Mechanic', selected.mechanic_name || '—'],
+                  ['Start Date', selected.start || '—'],
+                  ['Expected Completion', selected.expected || '—'],
+                  ['Completed On', selected.completed_at || '—'],
+                  ['Payment Method', selected.payment_method || '—'],
+                  ['Invoice / Payment Ref', selected.payment_reference || '—'],
+                  ['Notes', selected.notes || '—'],
+                ].map(([label, val]) => (
+                  <div key={label} className="flex justify-between gap-4 px-3.5 py-2.5">
+                    <span className="text-slate-500">{label}</span>
+                    <span className="max-w-[65%] text-right font-medium text-slate-800">{val}</span>
+                  </div>
+                ))}
+              </div>
+
+              {historyList.length > 0 && (
+                <div>
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                    Payment History ({historyList.length})
+                  </p>
+                  <div className="space-y-1.5">
+                    {historyList.map((entry, idx) => (
+                      <div
+                        key={entry.payment_id || idx}
+                        className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50 px-3 py-2"
+                      >
+                        <div>
+                          <p className="font-semibold text-slate-800">
+                            {currency(entry.amount)} · {entry.method || 'UPI'}
+                          </p>
+                          {(entry.reference || entry.notes) && (
+                            <p className="text-[11px] text-slate-500">
+                              {[entry.reference, entry.notes].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-slate-400">{entry.date || '—'}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
-          )},
-        ]} />
-      </Card>
-      {showForm && (
-        <RecordForm
-          title="Add maintenance"
-          onClose={() => setShowForm(false)}
-          fields={[
-            {
-              name: 'vehicle',
-              label: 'Vehicle',
-              type: 'select',
-              options: vehicles.length > 0 ? vehicles.map((v) => v.name) : ['Honda Activa 6G', 'Royal Enfield Classic 350', 'Ather 450X', 'TVS Jupiter', 'Yamaha FZ-S FI'],
-              required: true,
-            },
-            { name: 'type', label: 'Maintenance type', required: true },
-            { name: 'start', label: 'Start date', type: 'date', required: true },
-            { name: 'expected', label: 'Expected completion', type: 'date', required: true },
-            { name: 'cost', label: 'Estimated cost (₹)', type: 'number', min: 0, required: true },
-            { name: 'payment', label: 'Payment status', type: 'select', options: ['Pending', 'Paid'], required: true },
-          ]}
-          // FIX: Persist maintenance to backend and sync vehicle operational state
-          onSave={async (values) => {
-            try {
-              await maintenanceService.createMaintenance({
-                vehicle_name: values.vehicle,
-                maintenance_type: values.type,
-                start_date: values.start,
-                expected_date: values.expected,
-                estimated_cost: Number(values.cost),
-                payment_status: values.payment,
-              })
-              if (syncMaintenance) await syncMaintenance()
-              if (syncVehicles) await syncVehicles({ force: true })
-            } catch {
-              addRecord('maintenance', {
-                ...values,
-                id: nextId('MT', maintenance),
-                cost: Number(values.cost),
-                status: 'Ongoing',
-              })
-            }
-            setShowForm(false)
-          }}
-        />
-      )}
-      {selected && <DetailDialog title={`Maintenance history · ${selected.vehicle}`} record={selected} onClose={() => setSelected(null)} rows={Object.entries(selected).map(([key, value]) => [key, key === 'cost' ? currency(value) : value])} />}
+          </Modal>
+        )
+      })()}
     </div>
   )
 }
@@ -4417,6 +4820,12 @@ function Reports() {
   const totalPending =
     backendReports?.summary?.total_pending ??
     bookings.reduce((sum, b) => sum + (Number(b.pending) || 0), 0)
+  const totalMaintenanceCost =
+    backendReports?.summary?.total_maintenance_cost ??
+    maintenance.reduce((sum, item) => sum + (Number(item.cost) || 0), 0)
+  const netRevenue =
+    backendReports?.summary?.net_revenue ??
+    totalRev - (backendReports?.summary?.total_expenses ?? totalMaintenanceCost)
   // FIX: Resolve vehicle operational availability from fleetAvailability or availability
   const vehicleState = (vehicle) => vehicle.fleetAvailability || vehicle.availability
   const rentedVehiclesCount = vehicles.filter((v) => vehicleState(v) === 'Rented').length
@@ -4604,13 +5013,13 @@ function Reports() {
           <h2 className="text-sm font-semibold text-slate-900">Financial & Fleet Summary</h2>
           <div className="mt-4 space-y-3 text-xs">
             <p className="rounded-xl bg-emerald-50 px-3.5 py-3 leading-5 text-emerald-900">
-              Total collected payments stand at <strong>{currency(totalRev)}</strong> across verified counter and online transactions.
+              Total collected payments stand at <strong>{currency(totalRev)}</strong> across verified counter and online transactions (net after expenses: <strong>{currency(netRevenue)}</strong>).
             </p>
             <p className="rounded-xl bg-amber-50 px-3.5 py-3 leading-5 text-amber-900">
-              Outstanding receivables pending from active rentals: <strong>{currency(totalPending)}</strong>.
+              Outstanding receivables from rentals: <strong>{currency(totalPending)}</strong> · Fleet maintenance costs logged: <strong>{currency(totalMaintenanceCost)}</strong>.
             </p>
             <p className="rounded-xl bg-slate-50 px-3.5 py-3 leading-5 text-slate-600">
-              Fleet operations are tracking <strong>{vehicles.length}</strong> vehicles, <strong>{bookings.length}</strong> rental bookings, and <strong>{customers.length}</strong> registered customer profiles.
+              Fleet operations are tracking <strong>{vehicles.length}</strong> vehicles, <strong>{bookings.length}</strong> rental bookings, <strong>{maintenance.length}</strong> maintenance records, and <strong>{customers.length}</strong> registered customer profiles.
             </p>
           </div>
         </Card>
