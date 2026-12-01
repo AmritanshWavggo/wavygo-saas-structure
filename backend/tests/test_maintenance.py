@@ -201,6 +201,7 @@ def test_maintenance_payment_status_and_finance_sync(client, isolated_maintenanc
     assert created["paid_amount"] == 0.0
 
     vh_doc = isolated_maintenance_db["vehicles"].find_one({"id": "VH-1038"})
+    assert vh_doc is not None
     assert vh_doc["availability"] == "Maintenance"
     exp_doc = isolated_maintenance_db["expenses"].find_one({"id": f"EXP-{m_id}"})
     assert exp_doc is not None
@@ -228,6 +229,7 @@ def test_maintenance_payment_status_and_finance_sync(client, isolated_maintenanc
     assert len(part_data["payment_history"]) == 1
 
     exp_after_part = isolated_maintenance_db["expenses"].find_one({"id": f"EXP-{m_id}"})
+    assert exp_after_part is not None
     assert exp_after_part["paid_amount"] == 500.5
     assert exp_after_part["status"] == "Partially Paid"
 
@@ -263,9 +265,11 @@ def test_maintenance_payment_status_and_finance_sync(client, isolated_maintenanc
     assert len(final_data["payment_history"]) == 2
 
     vh_after_complete = isolated_maintenance_db["vehicles"].find_one({"id": "VH-1038"})
+    assert vh_after_complete is not None
     assert vh_after_complete["availability"] == "Available"
 
     exp_final = isolated_maintenance_db["expenses"].find_one({"id": f"EXP-{m_id}"})
+    assert exp_final is not None
     assert exp_final["amount"] == 2100.0
     assert exp_final["paid_amount"] == 2100.0
     assert exp_final["status"] == "Paid"
@@ -298,6 +302,7 @@ def test_maintenance_update_release_to_under_review_and_delete(client, isolated_
     assert upd.status_code == 200
     assert upd.json()["status"] == "Completed"
     vh_doc = isolated_maintenance_db["vehicles"].find_one({"id": "VH-1018"})
+    assert vh_doc is not None
     assert vh_doc["availability"] == "Under Review"
 
     # Second job deleted -> releases vehicle & removes linked expense
@@ -319,4 +324,5 @@ def test_maintenance_update_release_to_under_review_and_delete(client, isolated_
     assert del_res.status_code == 200
     assert isolated_maintenance_db["expenses"].find_one({"id": f"EXP-{m_id2}"}) is None
     vh_after_del = isolated_maintenance_db["vehicles"].find_one({"id": "VH-1018"})
+    assert vh_after_del is not None
     assert vh_after_del["availability"] == "Available"

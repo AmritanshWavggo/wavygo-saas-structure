@@ -462,6 +462,7 @@ def test_offline_booking_persists_customer_and_supports_decimal_payment(monkeypa
         bk1_id = bk1["id"]
 
         stored_bk1 = mock_db["bookings"].find_one({"id": bk1_id})
+        assert stored_bk1 is not None
         cust_doc = mock_db["customers"].find_one({"tenant_id": ObjectId(tenant_id), "phone": "9876501234"})
         assert cust_doc is not None
         assert "email" not in cust_doc  # None email omitted so sparse unique index is never violated
