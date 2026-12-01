@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 import logging
 import time
 from typing import Optional, List, Dict, Any
+from bson import ObjectId
 from fastapi import HTTPException, status
 from pymongo import ReturnDocument
 
@@ -11,6 +12,7 @@ from app.db.mongodb import get_database
 from app.modules.maintenance.schemas import (
     MaintenanceCreate,
     MaintenanceUpdate,
+    MaintenancePaymentRequest,
     MaintenanceResponse,
     MaintenanceStatsResponse,
     VehicleReviewStatusUpdate,
@@ -142,13 +144,32 @@ class MaintenanceService:
         """The sole maintenance-module writer for both operational availability fields."""
         db = self._get_db()
         if db is not None:
-            filt: dict[str, Any] = {"$or": [{"id": vehicle_id_or_name}, {"_id": vehicle_id_or_name}, {"makeModel": vehicle_id_or_name}, {"name": vehicle_id_or_name}]}
+            v_conds: list[dict[str, Any]] = [
+                {"id": vehicle_id_or_name},
+                {"_id": vehicle_id_or_name},
+                {"makeModel": vehicle_id_or_name},
+                {"name": vehicle_id_or_name},
+            ]
+            if ObjectId.is_valid(str(vehicle_id_or_name)):
+                v_conds.append({"_id": ObjectId(str(vehicle_id_or_name))})
+            filt: dict[str, Any] = {"$or": v_conds}
             if tenant_id:
-                filt = {"$and": [filt, {"$or": [{"tenantId": tenant_id}, {"tenant_id": tenant_id}, {"vendor_id": tenant_id}]}]}
+                t_conds: list[dict[str, Any]] = [{"tenantId": tenant_id}, {"tenant_id": tenant_id}, {"vendor_id": tenant_id}]
+                if ObjectId.is_valid(str(tenant_id)):
+                    t_conds.extend([
+                        {"tenantId": ObjectId(str(tenant_id))},
+                        {"tenant_id": ObjectId(str(tenant_id))},
+                        {"vendor_id": ObjectId(str(tenant_id))},
+                    ])
+                filt = {"$and": [filt, {"$or": t_conds}]}
             # FIX: Ensure a vehicle with an active rental is never silently overridden
             if require_not_rented:
                 filt = {"$and": [filt, {"availability": {"$ne": "Rented"}}, {"fleetAvailability": {"$ne": "Rented"}}]}
-            previous = db["vehicles"].find_one_and_update(filt, {"$set": {"fleetAvailability": availability, "availability": availability, "updatedAt": datetime.now(timezone.utc).isoformat()}}, return_document=ReturnDocument.BEFORE)
+            previous = db["vehicles"].find_one_and_update(
+                filt,
+                {"$set": {"fleetAvailability": availability, "availability": availability, "updatedAt": datetime.now(timezone.utc).isoformat()}},
+                return_document=ReturnDocument.BEFORE,
+            )
             if require_not_rented and not previous:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Vehicle has an active rental.")
             return previous
@@ -157,23 +178,133 @@ class MaintenanceService:
     def _update_vehicle_availability_internal(self, vehicle_id_or_name: str, availability: str):
         return self.set_vehicle_operational_state(vehicle_id_or_name, availability)
 
+    @staticmethod
+    def _normalize_maintenance_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = dict(doc)
+        normalized.pop("_id", None)
+        cost = round(float(normalized.get("cost") or 0.0), 2)
+        normalized["cost"] = cost
+        pay_status = normalized.get("payment") or "Pending"
+        if normalized.get("paid_amount") is None:
+            normalized["paid_amount"] = cost if pay_status == "Paid" else 0.0
+        else:
+            normalized["paid_amount"] = round(float(normalized["paid_amount"]), 2)
+        if not isinstance(normalized.get("payment_history"), list):
+            normalized["payment_history"] = []
+        return normalized
+
+    @staticmethod
+    def _sync_finance_expense(db: Any, record: Dict[str, Any], tenant_id: Optional[str]) -> None:
+        """Keep a linked Maintenance expense record synchronized in the finance expenses collection."""
+        if db is None:
+            return
+        m_id = str(record["id"])
+        exp_id = f"EXP-{m_id}"
+        cost = round(float(record.get("cost") or 0.0), 2)
+        paid_amount = round(float(record.get("paid_amount") or 0.0), 2)
+        work_status = str(record.get("status") or "Ongoing")
+        pay_status = str(record.get("payment") or "Pending")
+
+        try:
+            if (work_status == "Cancelled" and paid_amount <= 0) or (cost <= 0 and paid_amount <= 0):
+                db["expenses"].delete_one({"id": exp_id})
+                return
+
+            effective_amount = paid_amount if work_status == "Cancelled" else cost
+            effective_status = "Paid" if work_status == "Cancelled" else pay_status
+            raw_date = (record.get("paid_at") or "")[:10] if record.get("paid_at") else (record.get("start") or datetime.now(timezone.utc).strftime("%b %d, %Y"))
+            # Format ISO YYYY-MM-DD nicely if possible, or keep valid date string
+            date_str = str(raw_date).strip()
+            now_str = datetime.now(timezone.utc).isoformat()
+            eff_tenant = tenant_id or record.get("tenant_id") or record.get("vendor_id")
+            exp_doc: Dict[str, Any] = {
+                "id": exp_id,
+                "_id": exp_id,
+                "maintenance_id": m_id,
+                "vehicle_id": record.get("vehicle_id"),
+                "vehicle": record.get("vehicle"),
+                "category": "Maintenance",
+                "title": f"{record.get('vehicle', 'Vehicle')} — {record.get('type', 'Maintenance')} ({m_id})",
+                "amount": float(effective_amount),
+                "paid_amount": float(paid_amount),
+                "date": date_str,
+                "payment_method": record.get("payment_method") or "Cash",
+                "payee": record.get("mechanic_name") or "Workshop / Service Center",
+                "reference": record.get("payment_reference") or m_id,
+                "status": effective_status,
+                "notes": record.get("damage_details") or record.get("notes") or record.get("issue"),
+                "tenant_id": eff_tenant,
+                "vendor_id": eff_tenant,
+                "created_at": record.get("created_at") or now_str,
+                "updated_at": now_str,
+            }
+            db["expenses"].replace_one({"id": exp_id}, exp_doc, upsert=True)
+        except Exception as exc:
+            logger.warning("Non-fatal finance expense sync for maintenance %s: %s", m_id, exc)
+
+    def _next_maintenance_id(self, db: Any) -> str:
+        existing_nums: list[int] = []
+        for mid in self._memory_maintenance.keys():
+            if str(mid).startswith("MT-"):
+                try:
+                    existing_nums.append(int(str(mid).split("-")[1]))
+                except Exception:
+                    pass
+        if db is not None:
+            try:
+                for doc in db["maintenance"].find({}, {"id": 1}):
+                    mid = doc.get("id") or ""
+                    if str(mid).startswith("MT-"):
+                        try:
+                            existing_nums.append(int(str(mid).split("-")[1]))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        next_num = max(existing_nums, default=81) + 1
+        return f"MT-{next_num:03d}"
+
     def create_maintenance(self, payload: MaintenanceCreate, tenant_id: Optional[str] = None) -> MaintenanceResponse:
         now_dt = datetime.now(timezone.utc)
         now_str = now_dt.isoformat()
-
-        # Generate sequential / timestamp-based MT ID
-        existing_nums = []
-        for mid in self._memory_maintenance.keys():
-            if mid.startswith("MT-"):
-                try:
-                    existing_nums.append(int(mid.split("-")[1]))
-                except Exception:
-                    pass
-        next_num = max(existing_nums, default=81) + 1
-        m_id = f"MT-{next_num:03d}"
+        db = self._get_db()
+        m_id = self._next_maintenance_id(db)
 
         # Standardise damage / issue details
         damage = payload.damage_details or payload.issue or "Damaged during rental, sent for inspection & repairs."
+        cost = round(float(payload.cost or 0.0), 2)
+        pay_status = (payload.payment or "Pending").strip()
+        if payload.paid_amount is not None:
+            paid_amount = round(min(cost, max(0.0, float(payload.paid_amount))) if cost > 0 else max(0.0, float(payload.paid_amount)), 2)
+            if cost > 0:
+                if paid_amount >= cost - 0.005:
+                    pay_status = "Paid"
+                elif paid_amount > 0:
+                    pay_status = "Partially Paid"
+                else:
+                    pay_status = "Pending"
+            elif paid_amount > 0:
+                pay_status = "Paid"
+        else:
+            paid_amount = cost if pay_status == "Paid" else 0.0
+
+        pay_method = payload.payment_method.strip() if payload.payment_method else ("Cash" if paid_amount > 0 else None)
+        pay_ref = payload.payment_reference.strip() if payload.payment_reference else None
+        payment_history: List[Dict[str, Any]] = []
+        paid_at: Optional[str] = None
+        if paid_amount > 0:
+            paid_at = now_str
+            payment_history.append({
+                "id": f"MTP-{int(time.time() * 1000) % 1000000:06d}",
+                "amount": paid_amount,
+                "method": pay_method or "Cash",
+                "reference": pay_ref,
+                "date": payload.start.strip(),
+                "notes": "Initial maintenance payment",
+                "recorded_at": now_str,
+            })
+
+        work_status = payload.status.strip() if payload.status else "Ongoing"
 
         record: Dict[str, Any] = {
             "id": m_id,
@@ -185,9 +316,15 @@ class MaintenanceService:
             "issue": payload.issue.strip() if payload.issue else damage.strip(),
             "start": payload.start.strip(),
             "expected": payload.expected.strip() if payload.expected else None,
-            "cost": float(payload.cost),
-            "payment": payload.payment.strip() if payload.payment else "Pending",
-            "status": payload.status.strip() if payload.status else "Ongoing",
+            "cost": cost,
+            "paid_amount": paid_amount,
+            "payment": pay_status,
+            "payment_method": pay_method,
+            "payment_reference": pay_ref,
+            "paid_at": paid_at,
+            "completed_at": now_str if work_status == "Completed" else None,
+            "payment_history": payment_history,
+            "status": work_status,
             "mechanic_name": payload.mechanic_name.strip() if payload.mechanic_name else None,
             "notes": payload.notes.strip() if payload.notes else None,
             "tenant_id": tenant_id,
@@ -196,16 +333,16 @@ class MaintenanceService:
             "updated_at": now_str,
         }
 
-        # 1. Update vehicle status to "Maintenance"
+        # 1. Update vehicle status to "Maintenance" unless already created Completed
         vehicle_identifier = payload.vehicle_id or payload.vehicle
-        db = self._get_db()
         previous_vehicle = None
         if db is not None:
             # The fallback remains safe on standalone MongoDB: the state claim is
             # a guarded find_one_and_update and is compensated if insert fails.
-            # A transactional implementation is intentionally deferred until all
-            # maintenance writes can share a session.
             self._use_transactions(db)
+            v_match = [{"vehicle_details.id": vehicle_identifier}, {"vehicle": payload.vehicle}]
+            if vehicle_identifier and payload.vehicle and vehicle_identifier != payload.vehicle:
+                v_match.append({"vehicle_id": vehicle_identifier})
             # FIX: Check for active rental before sending vehicle to maintenance
             active = db["bookings"].find_one({"$and": [{"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}]}, {"status": {"$in": ["Active", "Returned"]}}, {"$or": [{"vehicle_details.id": vehicle_identifier}, {"vehicle": payload.vehicle}]}]})
             if active:
@@ -216,17 +353,19 @@ class MaintenanceService:
             if conflicts:
                 # FIX: use double quotes inside nested f-string for Python < 3.12 compatibility
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Maintenance conflicts with bookings: " + ", ".join(f'{item.get("id")} ({item.get("dates")})' for item in conflicts))
-            # FIX: Transition vehicle operational availability to Maintenance, requiring vehicle is not currently rented
-            previous_vehicle = self.set_vehicle_operational_state(vehicle_identifier, "Maintenance", tenant_id=tenant_id, require_not_rented=True)
+            if work_status not in ("Completed", "Cancelled"):
+                # FIX: Transition vehicle operational availability to Maintenance, requiring vehicle is not currently rented
+                previous_vehicle = self.set_vehicle_operational_state(vehicle_identifier, "Maintenance", tenant_id=tenant_id, require_not_rented=True)
             try:
                 db["maintenance"].replace_one({"id": m_id}, {**record, "_id": m_id}, upsert=True)
+                self._sync_finance_expense(db, record, tenant_id)
             except Exception:
                 if previous_vehicle:
                     db["vehicles"].update_one({"_id": previous_vehicle["_id"]}, {"$set": {"availability": previous_vehicle.get("availability"), "fleetAvailability": previous_vehicle.get("fleetAvailability")}})
                 raise
         else:
-            # FIX: Set operational state to Maintenance in memory fallback
-            self.set_vehicle_operational_state(vehicle_identifier, "Maintenance")
+            if work_status not in ("Completed", "Cancelled"):
+                self.set_vehicle_operational_state(vehicle_identifier, "Maintenance")
 
         try:
             from app.modules.notifications.service import create_notification
@@ -244,7 +383,7 @@ class MaintenanceService:
 
         # 3. Save in-memory
         self._memory_maintenance[m_id] = record
-        return MaintenanceResponse(**record)
+        return MaintenanceResponse(**self._normalize_maintenance_doc(record))
 
     def list_maintenance(
         self,
@@ -313,7 +452,7 @@ class MaintenanceService:
                 results.append(item)
             results = results[skip: skip + limit]
 
-        return [MaintenanceResponse(**item) for item in results]
+        return [MaintenanceResponse(**self._normalize_maintenance_doc(item)) for item in results]
 
     def get_maintenance(self, maintenance_id: str, tenant_id: Optional[str] = None) -> Optional[MaintenanceResponse]:
         db = self._get_db()
@@ -324,8 +463,7 @@ class MaintenanceService:
                     filt = {"$and": [filt, {"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}, {"tenant_id": None}, {"vendor_id": None}]}]}
                 doc = db["maintenance"].find_one(filt)
                 if doc:
-                    doc.pop("_id", None)
-                    return MaintenanceResponse(**doc)
+                    return MaintenanceResponse(**self._normalize_maintenance_doc(doc))
             except Exception:
                 pass
 
@@ -333,8 +471,33 @@ class MaintenanceService:
             m = self._memory_maintenance[maintenance_id]
             if tenant_id and m.get("tenant_id") and m.get("tenant_id") != tenant_id:
                 return None
-            return MaintenanceResponse(**m)
+            return MaintenanceResponse(**self._normalize_maintenance_doc(m))
         return None
+
+    def _release_vehicle_if_idle(self, db: Any, existing: MaintenanceResponse, maintenance_id: str, tenant_id: Optional[str], target_availability: str = "Available") -> None:
+        v_ident = existing.vehicle_id or existing.vehicle
+        active = db and db["bookings"].find_one({
+            "$and": [
+                {"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}]},
+                {"status": {"$in": ["Active", "Returned"]}},
+                {"$or": [{"vehicle_details.id": v_ident}, {"vehicle": existing.vehicle}]},
+            ]
+        })
+        if active:
+            self.set_vehicle_operational_state(v_ident, "Rented", tenant_id=tenant_id)
+            return
+        other_open = db and db["maintenance"].find_one({
+            "$and": [
+                {"id": {"$ne": maintenance_id}},
+                {"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}]},
+                {"$or": [{"vehicle_id": existing.vehicle_id}, {"vehicle": existing.vehicle}]},
+                {"status": {"$nin": ["Completed", "Cancelled"]}},
+            ]
+        })
+        if other_open:
+            return
+        safe_target = target_availability if target_availability in ("Available", "Under Review") else "Available"
+        self.set_vehicle_operational_state(v_ident, safe_target, tenant_id=tenant_id)
 
     def update_maintenance(self, maintenance_id: str, payload: MaintenanceUpdate, tenant_id: Optional[str] = None) -> Optional[MaintenanceResponse]:
         existing = self.get_maintenance(maintenance_id, tenant_id=tenant_id)
@@ -343,6 +506,7 @@ class MaintenanceService:
 
         now_str = datetime.now(timezone.utc).isoformat()
         update_dict: Dict[str, Any] = {"updated_at": now_str}
+        db = self._get_db()
 
         if payload.type is not None:
             update_dict["type"] = payload.type
@@ -354,40 +518,70 @@ class MaintenanceService:
             update_dict["start"] = payload.start
         if payload.expected is not None:
             update_dict["expected"] = payload.expected
+        effective_cost = round(float(payload.cost if payload.cost is not None else existing.cost), 2)
         if payload.cost is not None:
-            update_dict["cost"] = float(payload.cost)
-        if payload.payment is not None:
+            update_dict["cost"] = effective_cost
+        if payload.payment_method is not None:
+            update_dict["payment_method"] = payload.payment_method
+        if payload.payment_reference is not None:
+            update_dict["payment_reference"] = payload.payment_reference
+        if payload.paid_amount is not None:
+            new_paid = round(float(payload.paid_amount), 2)
+            update_dict["paid_amount"] = new_paid
+            if effective_cost > 0:
+                if new_paid >= effective_cost - 0.005:
+                    update_dict["payment"] = "Paid"
+                elif new_paid > 0:
+                    update_dict["payment"] = "Partially Paid"
+                else:
+                    update_dict["payment"] = "Pending"
+            if new_paid > 0 and not existing.paid_at:
+                update_dict["paid_at"] = now_str
+        elif payload.payment is not None:
             update_dict["payment"] = payload.payment
+            if payload.payment == "Paid":
+                update_dict["paid_amount"] = effective_cost
+                update_dict["paid_at"] = existing.paid_at or now_str
+            elif payload.payment == "Pending":
+                update_dict["paid_amount"] = 0.0
+
         if payload.status is not None:
             update_dict["status"] = payload.status
-            if payload.status == "Completed":
-                db_for_state = self._get_db()
-                active = db_for_state and db_for_state["bookings"].find_one({"$and": [{"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}]}, {"status": {"$in": ["Active", "Returned"]}}, {"$or": [{"vehicle_details.id": existing.vehicle_id}, {"vehicle": existing.vehicle}]}]})
-                self.set_vehicle_operational_state(existing.vehicle_id or existing.vehicle, "Rented" if active else "Available", tenant_id=tenant_id)
-                try:
-                    from app.modules.notifications.service import create_notification
-                    m_tenant = tenant_id or getattr(existing, "tenant_id", None) or getattr(existing, "vendor_id", None)
-                    create_notification(
-                        title="Maintenance Completed",
-                        message=f"{existing.vehicle} repairs completed. Vehicle is now Available.",
-                        notification_type="vehicle",
-                        severity="success",
-                        entity_id=maintenance_id,
-                        entity_type="vehicle",
-                        tenant_id=str(m_tenant) if m_tenant else None,
-                    )
-                except Exception:
-                    pass
+            if payload.status in ("Completed", "Cancelled"):
+                if payload.status == "Completed":
+                    update_dict["completed_at"] = now_str
+                target_avail = payload.vehicle_availability or "Available"
+                self._release_vehicle_if_idle(db, existing, maintenance_id, tenant_id, target_availability=target_avail)
+                if payload.status == "Completed":
+                    try:
+                        from app.modules.notifications.service import create_notification
+                        m_tenant = tenant_id
+                        create_notification(
+                            title="Maintenance Completed",
+                            message=f"{existing.vehicle} repairs completed. Vehicle is now {target_avail}.",
+                            notification_type="vehicle",
+                            severity="success",
+                            entity_id=maintenance_id,
+                            entity_type="vehicle",
+                            tenant_id=str(m_tenant) if m_tenant else None,
+                        )
+                    except Exception:
+                        pass
+            elif payload.status in ("Ongoing", "Pending") and existing.status != payload.status:
+                self.set_vehicle_operational_state(existing.vehicle_id or existing.vehicle, "Maintenance", tenant_id=tenant_id, require_not_rented=True)
+
         if payload.mechanic_name is not None:
             update_dict["mechanic_name"] = payload.mechanic_name
         if payload.notes is not None:
             update_dict["notes"] = payload.notes
 
         # Update in Mongo
-        db = self._get_db()
         if db is not None:
             try:
-                db["maintenance"].update_one({"$or": [{"id": maintenance_id}, {"_id": maintenance_id}]}, {"$set": update_dict})
+                filt: dict[str, Any] = {"$or": [{"id": maintenance_id}, {"_id": maintenance_id}]}
+                if tenant_id:
+                    filt = {"$and": [filt, {"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}, {"tenant_id": None}, {"vendor_id": None}]}]}
+                db["maintenance"].update_one(filt, {"$set": update_dict})
             except Exception:
                 pass
 
@@ -395,29 +589,137 @@ class MaintenanceService:
         if maintenance_id in self._memory_maintenance:
             self._memory_maintenance[maintenance_id].update(update_dict)
 
-        return self.get_maintenance(maintenance_id) or MaintenanceResponse(**{**existing.model_dump(), **update_dict})
+        updated_record = self.get_maintenance(maintenance_id, tenant_id=tenant_id)
+        merged_dict = updated_record.model_dump() if updated_record else self._normalize_maintenance_doc({**existing.model_dump(), **update_dict})
+        self._sync_finance_expense(db, merged_dict, tenant_id)
+        return updated_record or MaintenanceResponse(**merged_dict)
 
-    def complete_maintenance(self, maintenance_id: str, return_to_available: bool = True) -> Optional[MaintenanceResponse]:
+    def record_payment(self, maintenance_id: str, payload: MaintenancePaymentRequest, tenant_id: Optional[str] = None) -> Optional[MaintenanceResponse]:
+        existing = self.get_maintenance(maintenance_id, tenant_id=tenant_id)
+        if not existing:
+            return None
+
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat()
+        already_paid = round(float(existing.paid_amount or (existing.cost if existing.payment == "Paid" else 0.0)), 2)
+        pay_amount = round(float(payload.amount), 2)
+
+        if payload.final_cost is not None:
+            final_cost = round(float(payload.final_cost), 2)
+        elif float(existing.cost or 0.0) <= 0:
+            final_cost = round(already_paid + pay_amount, 2)
+        else:
+            final_cost = round(float(existing.cost), 2)
+
+        new_paid = round(already_paid + pay_amount, 2)
+        if final_cost > 0 and new_paid > final_cost + 0.005:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Payment of ₹{pay_amount:.2f} plus already paid ₹{already_paid:.2f} exceeds total maintenance cost of ₹{final_cost:.2f}. Update Total Cost if bill increased.",
+            )
+
+        if final_cost <= 0 or new_paid >= final_cost - 0.005:
+            new_pay_status = "Paid"
+        elif new_paid > 0:
+            new_pay_status = "Partially Paid"
+        else:
+            new_pay_status = "Pending"
+
+        tx_id = f"MTP-{int(time.time() * 1000) % 1000000:06d}"
+        pay_date = payload.payment_date.strip() if payload.payment_date else now_dt.strftime("%Y-%m-%d")
+        method = payload.method.strip() if payload.method else "UPI"
+        ref = payload.reference.strip() if payload.reference else None
+
+        tx_entry = {
+            "id": tx_id,
+            "amount": pay_amount,
+            "method": method,
+            "reference": ref,
+            "date": pay_date,
+            "notes": payload.notes.strip() if payload.notes else None,
+            "recorded_at": now_str,
+        }
+        history = list(existing.payment_history or []) + [tx_entry]
+
+        update_dict: Dict[str, Any] = {
+            "cost": final_cost,
+            "paid_amount": new_paid,
+            "payment": new_pay_status,
+            "payment_method": method,
+            "payment_reference": ref or existing.payment_reference,
+            "paid_at": pay_date,
+            "payment_history": history,
+            "updated_at": now_str,
+        }
+        if payload.mechanic_name and payload.mechanic_name.strip():
+            update_dict["mechanic_name"] = payload.mechanic_name.strip()
+        if payload.notes and payload.notes.strip():
+            update_dict["notes"] = payload.notes.strip()
+
+        db = self._get_db()
+        if payload.mark_completed and existing.status != "Completed":
+            update_dict["status"] = "Completed"
+            update_dict["completed_at"] = now_str
+            self._release_vehicle_if_idle(db, existing, maintenance_id, tenant_id, target_availability="Available")
+
+        if db is not None:
+            filt: dict[str, Any] = {"$or": [{"id": maintenance_id}, {"_id": maintenance_id}]}
+            if tenant_id:
+                filt = {"$and": [filt, {"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}, {"tenant_id": None}, {"vendor_id": None}]}]}
+            db["maintenance"].update_one(filt, {"$set": update_dict})
+
+        if maintenance_id in self._memory_maintenance:
+            self._memory_maintenance[maintenance_id].update(update_dict)
+
+        updated_record = self.get_maintenance(maintenance_id, tenant_id=tenant_id)
+        merged_dict = updated_record.model_dump() if updated_record else self._normalize_maintenance_doc({**existing.model_dump(), **update_dict})
+        self._sync_finance_expense(db, merged_dict, tenant_id)
+
+        try:
+            from app.modules.notifications.service import create_notification
+            create_notification(
+                title="Maintenance Payment Recorded",
+                message=f"Recorded ₹{pay_amount:,.2f} via {method} for {existing.vehicle} ({maintenance_id}).",
+                notification_type="payment",
+                severity="success",
+                entity_id=maintenance_id,
+                entity_type="maintenance",
+                tenant_id=tenant_id or None,
+            )
+        except Exception:
+            pass
+
+        return updated_record or MaintenanceResponse(**merged_dict)
+
+    def complete_maintenance(self, maintenance_id: str, return_to_available: bool = True, tenant_id: Optional[str] = None) -> Optional[MaintenanceResponse]:
         """Mark maintenance job as completed and release vehicle back to Available."""
-        existing = self.get_maintenance(maintenance_id)
+        existing = self.get_maintenance(maintenance_id, tenant_id=tenant_id)
         if not existing:
             return None
 
         db = self._get_db()
         raw = db and db["maintenance"].find_one({"$or": [{"id": maintenance_id}, {"_id": maintenance_id}]})
-        tenant_id = str(raw.get("tenant_id") or raw.get("vendor_id")) if raw and (raw.get("tenant_id") or raw.get("vendor_id")) else None
-        update_payload = MaintenanceUpdate(status="Completed")
-        res = self.update_maintenance(maintenance_id, update_payload, tenant_id=tenant_id)
+        resolved_tenant = tenant_id or (str(raw.get("tenant_id") or raw.get("vendor_id")) if raw and (raw.get("tenant_id") or raw.get("vendor_id")) else None)
+        update_payload = MaintenanceUpdate(
+            status="Completed",
+            vehicle_availability="Available" if return_to_available else "Under Review",
+        )
+        return self.update_maintenance(maintenance_id, update_payload, tenant_id=resolved_tenant)
 
-        return res
-
-    def delete_maintenance(self, maintenance_id: str) -> bool:
+    def delete_maintenance(self, maintenance_id: str, tenant_id: Optional[str] = None) -> bool:
+        existing = self.get_maintenance(maintenance_id, tenant_id=tenant_id)
         db = self._get_db()
         if db is not None:
             try:
-                res = db["maintenance"].delete_one({"$or": [{"id": maintenance_id}, {"_id": maintenance_id}]})
+                filt: dict[str, Any] = {"$or": [{"id": maintenance_id}, {"_id": maintenance_id}]}
+                if tenant_id:
+                    filt = {"$and": [filt, {"$or": [{"tenant_id": tenant_id}, {"vendor_id": tenant_id}, {"tenant_id": None}, {"vendor_id": None}]}]}
+                res = db["maintenance"].delete_one(filt)
                 if res.deleted_count > 0:
                     self._memory_maintenance.pop(maintenance_id, None)
+                    db["expenses"].delete_one({"id": f"EXP-{maintenance_id}"})
+                    if existing and existing.status not in ("Completed", "Cancelled"):
+                        self._release_vehicle_if_idle(db, existing, maintenance_id, tenant_id, target_availability="Available")
                     return True
             except Exception:
                 pass
@@ -447,15 +749,20 @@ class MaintenanceService:
 
     def get_stats(self, tenant_id: Optional[str] = None) -> MaintenanceStatsResponse:
         records = self.list_maintenance(limit=1000, tenant_id=tenant_id)
-        open_count = sum(1 for r in records if r.status == "Ongoing")
-        completed_count = sum(1 for r in records if r.status == "Completed")
-        total_costs = sum(r.cost for r in records)
+        active_records = [r for r in records if r.status != "Cancelled"]
+        open_count = sum(1 for r in active_records if r.status in ("Ongoing", "Pending"))
+        completed_count = sum(1 for r in active_records if r.status == "Completed")
+        total_costs = round(sum(float(r.cost or 0.0) for r in active_records), 2)
+        paid_costs = round(sum(float(r.paid_amount if r.paid_amount is not None else (r.cost if r.payment == "Paid" else 0.0)) for r in active_records), 2)
+        pending_costs = max(0.0, round(total_costs - paid_costs, 2))
 
         return MaintenanceStatsResponse(
             open_jobs=open_count,
             completed_jobs=completed_count,
             total_cost=total_costs,
             total_jobs=len(records),
+            paid_cost=paid_costs,
+            pending_cost=pending_costs,
         )
 
 

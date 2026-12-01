@@ -404,3 +404,107 @@ def test_booking_pickup_and_return_otp_flow(monkeypatch):
     assert verify_return.status_code == 200
     assert verify_return.json()["verified"] is True
     assert verify_return.json()["booking"]["status"] == "Completed"
+
+
+def test_offline_booking_persists_customer_and_supports_decimal_payment(monkeypatch):
+    from bson import ObjectId
+    import mongomock
+    from app.modules.auth.security import get_current_vendor
+
+    mock_db = mongomock.MongoClient()["booking_customer_persistence_test"]
+    mock_db["customers"].create_index([("tenant_id", 1), ("phone", 1)], unique=True)
+    mock_db["customers"].create_index(
+        [("tenant_id", 1), ("email", 1)],
+        unique=True,
+        partialFilterExpression={"email": {"$type": "string", "$gt": ""}},
+    )
+    mock_db["payments"].create_index(
+        [("tenant_id", 1), ("idempotency_key", 1)],
+        unique=True,
+        partialFilterExpression={"idempotency_key": {"$type": "string", "$gt": ""}},
+    )
+    mock_db["payments"].create_index(
+        [("tenant_id", 1), ("booking", 1), ("transaction_reference", 1)],
+        unique=True,
+        partialFilterExpression={"transaction_reference": {"$type": "string", "$gt": ""}},
+    )
+
+    tenant_id = str(ObjectId())
+    monkeypatch.setattr("app.modules.bookings.service.get_database", lambda: mock_db)
+    monkeypatch.setattr("app.modules.payments.service.get_database", lambda: mock_db)
+    monkeypatch.setattr("app.modules.notifications.service.get_database", lambda: mock_db)
+    monkeypatch.setattr("app.modules.bookings.router._get_tenant_id", lambda request: tenant_id)
+
+    previous_db = getattr(app.state, "database", None)
+    app.state.database = mock_db
+
+    def authenticated_vendor():
+        return {"_id": ObjectId(tenant_id), "email": "cust-test@example.com", "is_active": True}
+
+    app.dependency_overrides[get_current_vendor] = authenticated_vendor
+    try:
+        # 1. Create offline booking without email -> customer must persist & not store temp CU-xxx ID
+        payload1 = _offline_booking_payload({
+            "name": "Walkin Customer One",
+            "phone": "9876501234",
+            "email": None,
+        })
+        payload1["rental"]["start_date"] = "2026-12-01"
+        payload1["rental"]["end_date"] = "2026-12-02"
+        payload1["rental"]["add_ons"] = False
+        payload1["rental"]["discount"] = 0
+        payload1["payment"]["deposit"] = False
+        payload1["payment"]["paid_amount"] = 0
+
+        res1 = client.post("/api/v1/bookings/offline", json=payload1)
+        assert res1.status_code == 201
+        bk1 = res1.json()
+        bk1_id = bk1["id"]
+
+        stored_bk1 = mock_db["bookings"].find_one({"id": bk1_id})
+        assert stored_bk1 is not None
+        cust_doc = mock_db["customers"].find_one({"tenant_id": ObjectId(tenant_id), "phone": "9876501234"})
+        assert cust_doc is not None
+        assert "email" not in cust_doc  # None email omitted so sparse unique index is never violated
+        assert stored_bk1["customer_details"]["id"] == str(cust_doc["_id"])
+
+        # 2. Record decimal amount (26.5) against booking payment endpoint
+        pay_res = client.post(
+            f"/api/v1/bookings/offline/{bk1_id}/payments",
+            json={"amount": 26.5, "method": "UPI", "reference": "DEC-26-5"},
+        )
+        assert pay_res.status_code == 200
+        pay_bk = pay_res.json()
+        assert pay_bk["paid"] == 26.5
+        assert round(pay_bk["pending"], 2) == round(pay_bk["total_amount"] - 26.5, 2)
+
+        # 3. Second booking for same phone in +91 format must reuse the same customer without duplicating
+        payload2 = _offline_booking_payload({
+            "name": "Walkin Customer One",
+            "phone": "+91 98765 01234",
+            "email": None,
+        })
+        payload2["vehicle"]["vehicle_id"] = "VH-CUST-2"
+        payload2["rental"]["start_date"] = "2026-12-04"
+        payload2["rental"]["end_date"] = "2026-12-05"
+        payload2["rental"]["add_ons"] = False
+        payload2["rental"]["discount"] = 0
+        payload2["payment"]["deposit"] = False
+        payload2["payment"]["paid_amount"] = 100.0
+
+        res2 = client.post("/api/v1/bookings/offline", json=payload2)
+        assert res2.status_code == 201
+        assert mock_db["customers"].count_documents({"tenant_id": ObjectId(tenant_id)}) == 1
+
+        # 4. Customers list endpoint returns aggregated bookings, paid & pending across both rentals
+        cust_list_res = client.get("/api/v1/customers/")
+        assert cust_list_res.status_code == 200
+        items = cust_list_res.json()["items"]
+        assert len(items) == 1
+        assert items[0]["name"] == "Walkin Customer One"
+        assert items[0]["bookings"] == 2
+        assert items[0]["paid"] == 126.5
+        assert items[0]["pending"] > 0
+    finally:
+        app.state.database = previous_db
+        app.dependency_overrides.pop(get_current_vendor, None)

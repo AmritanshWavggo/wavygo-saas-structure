@@ -92,3 +92,89 @@ def test_expenses_crud():
     get_after_del = client.get(f"/api/v1/finance/expenses/{exp_id}")
     assert get_after_del.status_code == 404
 
+
+def test_finance_overview_deduplicates_linked_maintenance_expenses(monkeypatch):
+    import mongomock
+
+    tenant_id = "test-tenant-finance-1"
+    mock_db = mongomock.MongoClient()["finance_maint_dedup"]
+    mock_db["payments"].insert_one({
+        "id": "PAY-001",
+        "booking": "BK-TEST-01",
+        "customer": "Ravi Kumar",
+        "amount": 5000.0,
+        "method": "UPI",
+        "status": "Paid",
+        "date": "2026-11-28",
+        "tenant_id": tenant_id,
+        "vendor_id": tenant_id,
+        "created_at": "2026-11-28T10:00:00",
+        "updated_at": "2026-11-28T10:00:00",
+    })
+    mock_db["maintenance"].insert_one({
+        "id": "MT-901",
+        "vehicle": "Honda Activa 6G",
+        "type": "Periodic Service",
+        "cost": 1200.0,
+        "paid_amount": 400.0,
+        "payment": "Partially Paid",
+        "payment_method": "UPI",
+        "status": "Ongoing",
+        "start": "2026-11-28",
+        "tenant_id": tenant_id,
+        "created_at": "2026-11-28T10:00:00",
+        "updated_at": "2026-11-28T10:00:00",
+    })
+    # Linked expense auto-created by maintenance sync
+    mock_db["expenses"].insert_one({
+        "id": "EXP-MT-901",
+        "category": "Maintenance",
+        "title": "Maintenance: Honda Activa 6G",
+        "amount": 1200.0,
+        "paid_amount": 400.0,
+        "payment_method": "UPI",
+        "status": "Partially Paid",
+        "date": "2026-11-28",
+        "maintenance_id": "MT-901",
+        "tenant_id": tenant_id,
+        "vendor_id": tenant_id,
+        "created_at": "2026-11-28T10:00:00",
+        "updated_at": "2026-11-28T10:00:00",
+    })
+    # Regular non-maintenance expense
+    mock_db["expenses"].insert_one({
+        "id": "EXP-OP-01",
+        "category": "Fuel",
+        "title": "Hub fuel top-up",
+        "amount": 300.0,
+        "payment_method": "Cash",
+        "status": "Paid",
+        "date": "2026-11-28",
+        "tenant_id": tenant_id,
+        "vendor_id": tenant_id,
+        "created_at": "2026-11-28T10:00:00",
+        "updated_at": "2026-11-28T10:00:00",
+    })
+
+    monkeypatch.setattr("app.modules.finance.router._get_tenant_id", lambda request: tenant_id)
+    monkeypatch.setattr("app.modules.finance.service.get_database", lambda: mock_db)
+    monkeypatch.setattr("app.modules.payments.service.get_database", lambda: mock_db)
+    monkeypatch.setattr("app.modules.maintenance.service.get_database", lambda: mock_db)
+    monkeypatch.setattr("app.modules.bookings.service.get_database", lambda: mock_db)
+
+    ov_res = client.get("/api/v1/finance/overview")
+    assert ov_res.status_code == 200, ov_res.text
+    overview = ov_res.json()
+    assert overview["total_revenue"] == 5000.0
+    assert overview["maintenance_costs"] == 1200.0
+    assert overview["paid_maintenance_costs"] == 400.0
+    assert overview["pending_maintenance_costs"] == 800.0
+    assert overview["operating_expenses"] == 300.0
+    assert overview["total_expenses"] == 1500.0
+    assert overview["estimated_net"] == 3500.0
+
+    cashflow = client.get("/api/v1/finance/cashflow").json()
+    assert cashflow["total_inflow"] == 5000.0
+    assert cashflow["total_outflow"] == 700.0
+    assert cashflow["net_cashflow"] == 4300.0
+

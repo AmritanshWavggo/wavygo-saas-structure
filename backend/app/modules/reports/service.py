@@ -164,6 +164,23 @@ class ReportsService:
 
         total_pending = sum(float(b.get("pending") or 0.0) for b in bookings)
         active_bookings = sum(1 for b in bookings if b.get("status") == "Active")
+        total_maintenance_cost = round(
+            sum(
+                float(m.get("cost") or 0.0)
+                for m in maintenance
+                if str(m.get("status") or "").lower() != "cancelled"
+            ),
+            2,
+        )
+        total_expenses = total_maintenance_cost
+        try:
+            from app.modules.finance.service import finance_service
+            overview = finance_service.get_overview(tenant_id=tenant_id)
+            total_maintenance_cost = round(float(overview.maintenance_costs or total_maintenance_cost), 2)
+            total_expenses = round(float(overview.total_expenses or total_maintenance_cost), 2)
+        except Exception:
+            pass
+        net_revenue = round(total_revenue - total_expenses, 2)
 
         total_v = len(vehicles)
         rented_v = sum(
@@ -179,6 +196,9 @@ class ReportsService:
             total_vehicles=total_v,
             total_maintenance=len(maintenance),
             total_pending=total_pending,
+            total_maintenance_cost=total_maintenance_cost,
+            total_expenses=total_expenses,
+            net_revenue=net_revenue,
         )
 
     def get_utilization_by_type(self, tenant_id: Optional[str] = None) -> List[UtilizationByTypeItem]:

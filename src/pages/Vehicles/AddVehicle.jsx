@@ -198,8 +198,8 @@ function AddVehicle() {
           <div className="mb-1"><h2 className="text-lg font-semibold text-slate-900">Pricing & availability</h2><p className="mt-1 text-sm text-slate-500">Set the minimum rental period, package amount, daily rate, and pickup location.</p></div>
           <div className="grid gap-4 sm:grid-cols-2">
             <VehicleInput data={data} errors={errors} update={update} label="Minimum rental period (Days)" name="minimumDays" type="number" min="1" required help="How many days a customer must rent at minimum." />
-            <VehicleInput data={data} errors={errors} update={update} label="Minimum rental package amount (₹)" name="minRentalPackageAmount" type="number" min="1" placeholder="e.g. 1,500" help="Total cost for the minimum rental period (auto-calculates daily rate)." />
-            <VehicleInput data={data} errors={errors} update={update} label="Daily rental rate (₹ / day)" name="rate" type="number" min="1" placeholder="e.g. 500" required help="Calculated as: Package amount ÷ Minimum rental days." />
+            <VehicleInput data={data} errors={errors} update={update} label="Minimum rental package amount (₹)" name="minRentalPackageAmount" type="number" min="1" step="any" placeholder="e.g. 1,500" help="Total cost for the minimum rental period (auto-calculates daily rate)." />
+            <VehicleInput data={data} errors={errors} update={update} label="Daily rental rate (₹ / day)" name="rate" type="number" min="1" step="any" placeholder="e.g. 500" required help="Calculated as: Package amount ÷ Minimum rental days." />
             <VehicleInput data={data} errors={errors} update={update} label="Pickup location" name="location" placeholder="e.g. Indiranagar, Bengaluru" required />
             <div className="sm:col-span-2 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs font-semibold text-emerald-900">

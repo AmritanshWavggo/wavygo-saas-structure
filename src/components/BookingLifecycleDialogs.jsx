@@ -9,7 +9,7 @@ function localDateTimeNow() {
 }
 
 function currency(value) {
-  return `₹${Number(value || 0).toLocaleString('en-IN')}`
+  return `₹${Number(value || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
 }
 
 function errorMessage(error) {
@@ -141,9 +141,14 @@ export function BookingLifecycleDialog({ action, booking, onClose, onSuccess }) 
     e?.preventDefault()
     setPaymentError('')
     setPaymentSuccessMsg('')
-    const num = Number(collectAmount)
+    const num = Math.round((Number(collectAmount) + Number.EPSILON) * 100) / 100
     if (isNaN(num) || num <= 0) {
       setPaymentError('Please enter a valid positive amount.')
+      return
+    }
+    const maxDue = Number(returnResult.finalBill?.outstanding || 0)
+    if (num > maxDue + 0.005) {
+      setPaymentError(`Payment amount cannot exceed outstanding balance of ${currency(maxDue)}.`)
       return
     }
     if (collectMethod === 'UPI' && !collectRef.trim()) {
@@ -159,8 +164,8 @@ export function BookingLifecycleDialog({ action, booking, onClose, onSuccess }) 
       })
       const oldPaid = Number(returnResult.finalBill?.paid || 0)
       const oldTotal = Number(returnResult.finalBill?.finalTotal || returnResult.total_amount || 0)
-      const newPaid = oldPaid + num
-      const newOutstanding = Math.max(0, oldTotal - newPaid)
+      const newPaid = Math.round((oldPaid + num + Number.EPSILON) * 100) / 100
+      const newOutstanding = Math.max(0, Math.round((oldTotal - newPaid + Number.EPSILON) * 100) / 100)
 
       setReturnResult({
         ...returnResult,
@@ -344,8 +349,9 @@ export function BookingLifecycleDialog({ action, booking, onClose, onSuccess }) 
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">Amount to Collect (₹)</label>
                     <input
                       type="number"
-                      min="1"
-                      max={outstanding}
+                      min="0.01"
+                      step="any"
+                      max={Math.ceil(outstanding * 100) / 100}
                       value={collectAmount}
                       onChange={(e) => setCollectAmount(e.target.value)}
                       disabled={collectingPayment}
@@ -508,7 +514,7 @@ export function BookingLifecycleDialog({ action, booking, onClose, onSuccess }) 
           </div>
 
           <p className="mt-4 text-xs text-slate-500">Late charges are calculated by the backend using the booked return time.</p>
-          <div className="mt-3 grid grid-cols-2 gap-3"><label className="text-xs font-medium text-slate-700">Manual extra charge<input aria-label="Manual extra charge" type="number" min="0" step="0.01" value={extraCharges} onChange={(event) => setExtraCharges(event.target.value)} disabled={submitting} className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" /></label><label className="text-xs font-medium text-slate-700">Reason<input aria-label="Extra charge reason" value={extraChargeReason} onChange={(event) => setExtraChargeReason(event.target.value)} disabled={submitting} className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" /></label></div>
+          <div className="mt-3 grid grid-cols-2 gap-3"><label className="text-xs font-medium text-slate-700">Manual extra charge<input aria-label="Manual extra charge" type="number" min="0" step="any" value={extraCharges} onChange={(event) => setExtraCharges(event.target.value)} disabled={submitting} className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" /></label><label className="text-xs font-medium text-slate-700">Reason<input aria-label="Extra charge reason" value={extraChargeReason} onChange={(event) => setExtraChargeReason(event.target.value)} disabled={submitting} className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" /></label></div>
           {existingBill && <div className="mt-4 grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-3 text-xs text-slate-600"><span>Base: {currency(existingBill.base)}</span><span>Discount: {currency(existingBill.discount)}</span><span>Deposit: {currency(existingBill.deposit)}</span><span>Additional: {currency(existingBill.additionalCharges)}</span><span>Final: {currency(existingBill.finalTotal)}</span><span>Outstanding: {currency(existingBill.outstanding)}</span></div>}
         </>}
         <div className="mt-5 flex justify-end gap-2 border-t border-slate-100 pt-4"><button type="button" onClick={onClose} disabled={submitting} className="rounded-lg border border-slate-200 px-4 py-2 text-sm">Cancel</button><button type="submit" disabled={submitting} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{submitting ? <><RefreshCw size={15} className="animate-spin" />Saving...</> : <><Check size={16} />Confirm</>}</button></div>
